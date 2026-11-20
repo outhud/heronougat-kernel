@@ -5107,6 +5107,8 @@ retry:
 			}
 			continue;
 		}
+		/* last kernel write done (fd fixups): before userspace reads */
+		binder_alloc_sync_user_view(&proc->alloc, t->buffer);
 		trd->data_size = t->buffer->data_size;
 		trd->offsets_size = t->buffer->offsets_size;
 		trd->data.ptr.buffer = t->buffer->user_data;

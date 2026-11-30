@@ -17,6 +17,10 @@
  * the mappings: VM_DONTCOPY (the original zapped them in vm_ops->open); the kernel-internal get_msm_hw3d_file() for the MDP blitter is left out.
  */
 #include <linux/clk.h>
+#include <linux/dma-buf.h>
+#include <linux/genalloc.h>
+#include <linux/iosys-map.h>
+#include <linux/scatterlist.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -34,6 +38,28 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <uapi/linux/msm_hw3d.h>
+#include <asm/cacheflush.h>
+
+/*
+ * Gralloc pool (hero-art stage 13h, HWC.md). The GPU addresses memory only through two windows of a 24-bit
+ * space, EBI at GPU 0x100000 and SMI after it, so a buffer the GPU samples in place (the library's
+ * GL_QUALCOMM_direct_texture) or renders into must lie in one of those regions. The library leaves the
+ * first part of EBI to gralloc (its GraphicsOEMConfig reserve, 0x12c000 in the stock copy; the private
+ * runtime copy reserves pool_kb). That part is handed out here as dma-bufs: any process can map them
+ * (SurfaceFlinger, the apps), hero_mddi can scan them out (PRIME import: contiguous, DMA address =
+ * physical address, no IOMMU), and the composer gets each buffer's EBI offset with HW3D_BUF_INFO.
+ * pool_kb=0 (the default) leaves the driver exactly as before.
+ * CPU mappings are cached by default (pool_cached): the ARM1136's data cache is VIPT aliasing and each
+ * process maps a buffer at its own address, so begin/end_cpu_access (DMA_BUF_IOCTL_SYNC, from gralloc
+ * lock/unlock) clean and invalidate the whole data cache (16 KB; one CP15 operation). pool_cached=0 maps
+ * them write-combined instead (no flushes; slower CPU reads).
+ */
+static unsigned int pool_kb;
+module_param(pool_kb, uint, 0444);
+MODULE_PARM_DESC(pool_kb, "KiB at the start of the EBI region exported as dma-bufs for gralloc (0: off)");
+static bool pool_cached = true;
+module_param(pool_cached, bool, 0444);
+MODULE_PARM_DESC(pool_cached, "map pool buffers cached (flush on sync) instead of write-combined");
 
 struct mem_region {
 	phys_addr_t		pbase;
@@ -60,6 +86,12 @@ struct hw3d_info {
 	spinlock_t		lock;
 	struct file		*client_file;
 	struct task_struct	*client_task;
+
+	struct gen_pool		*pool;		/* EBI [0, pool_size): gralloc buffers */
+	size_t			pool_size;
+	atomic_t		pool_bufs;
+	atomic_long_t		pool_used, pool_peak;
+	atomic_t		pool_fails;
 };
 static struct hw3d_info *hw3d_info;
 
@@ -315,14 +347,184 @@ static int hw3d_mmap(struct file *file, struct vm_area_struct *vma)
 		ret = -EAGAIN;
 		goto out;
 	}
-	/* a new owner never sees the previous owner's data */
-	if (region != HW3D_REGS)
+	/* a new owner never sees the previous owner's data; the gralloc pool is cleared per buffer instead */
+	if (region == HW3D_EBI && info->pool)
+		memset_io(info->regions[region].vbase + info->pool_size, 0,
+			  info->regions[region].size - info->pool_size);
+	else if (region != HW3D_REGS)
 		memset_io(info->regions[region].vbase, 0, info->regions[region].size);
 	vma->vm_ops = &hw3d_vm_ops;
 	data->vmas[region] = vma;
 out:
 	mutex_unlock(&data->mutex);
 	return ret;
+}
+
+struct hw3d_buf {
+	struct hw3d_info	*info;
+	phys_addr_t		phys;
+	size_t			size;
+	u32			offset;		/* from the start of EBI: GPU address - 0x100000 */
+};
+
+static struct sg_table *hw3d_buf_map(struct dma_buf_attachment *a, enum dma_data_direction dir)
+{
+	struct hw3d_buf *b = a->dmabuf->priv;
+	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
+		kfree(sgt);
+		return ERR_PTR(-ENOMEM);
+	}
+	/* outside the kernel's RAM, so no struct page: importers here (DRM GEM DMA) use the DMA address,
+	 * which is the physical address on this SoC (no IOMMU, no DMA offset) */
+	sgt->sgl->length = b->size;
+	sg_dma_address(sgt->sgl) = b->phys;
+	sg_dma_len(sgt->sgl) = b->size;
+	return sgt;
+}
+
+static void hw3d_buf_unmap(struct dma_buf_attachment *a, struct sg_table *sgt, enum dma_data_direction dir)
+{
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static int hw3d_buf_mmap(struct dma_buf *db, struct vm_area_struct *vma)
+{
+	struct hw3d_buf *b = db->priv;
+	unsigned long size = vma->vm_end - vma->vm_start;
+
+	if (vma->vm_pgoff + (size >> PAGE_SHIFT) > b->size >> PAGE_SHIFT)
+		return -EINVAL;
+	if (!pool_cached)
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	return remap_pfn_range(vma, vma->vm_start, (b->phys >> PAGE_SHIFT) + vma->vm_pgoff, size,
+			       vma->vm_page_prot);
+}
+
+/* every process maps a buffer at its own cache colour: write back and discard all of them */
+static int hw3d_buf_cpu_access(struct dma_buf *db, enum dma_data_direction dir)
+{
+	if (pool_cached)
+		flush_cache_all();
+	return 0;
+}
+
+static int hw3d_buf_vmap(struct dma_buf *db, struct iosys_map *map)
+{
+	struct hw3d_buf *b = db->priv;
+
+	iosys_map_set_vaddr(map, (void __force *)(b->info->regions[HW3D_EBI].vbase + b->offset));
+	return 0;
+}
+
+static void hw3d_buf_free(struct hw3d_buf *b)
+{
+	struct hw3d_info *info = b->info;
+
+	gen_pool_free(info->pool, b->phys, b->size);
+	atomic_long_sub(b->size, &info->pool_used);
+	atomic_dec(&info->pool_bufs);
+	kfree(b);
+}
+
+static void hw3d_buf_release(struct dma_buf *db)
+{
+	hw3d_buf_free(db->priv);
+}
+
+static const struct dma_buf_ops hw3d_buf_ops = {
+	.map_dma_buf		= hw3d_buf_map,
+	.unmap_dma_buf		= hw3d_buf_unmap,
+	.mmap			= hw3d_buf_mmap,
+	.begin_cpu_access	= hw3d_buf_cpu_access,
+	.end_cpu_access		= hw3d_buf_cpu_access,
+	.vmap			= hw3d_buf_vmap,
+	.release		= hw3d_buf_release,
+};
+
+static long hw3d_alloc(struct hw3d_info *info, struct hw3d_alloc __user *ua)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(exp);
+	struct hw3d_alloc a;
+	struct hw3d_buf *b;
+	struct dma_buf *db;
+	long used;
+	int fd;
+
+	if (!info->pool)
+		return -ENODEV;
+	if (copy_from_user(&a, ua, sizeof(a)))
+		return -EFAULT;
+	if (!a.size || a.size > info->pool_size || a.flags)
+		return -EINVAL;
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->info = info;
+	b->size = PAGE_ALIGN(a.size);
+	b->phys = gen_pool_alloc(info->pool, b->size);
+	if (!b->phys) {
+		atomic_inc(&info->pool_fails);
+		kfree(b);
+		return -ENOMEM;
+	}
+	b->offset = b->phys - info->regions[HW3D_EBI].pbase;
+	memset_io(info->regions[HW3D_EBI].vbase + b->offset, 0, b->size);	/* no data from an earlier owner */
+	used = atomic_long_add_return(b->size, &info->pool_used);
+	if (used > atomic_long_read(&info->pool_peak))
+		atomic_long_set(&info->pool_peak, used);
+	atomic_inc(&info->pool_bufs);
+
+	exp.ops = &hw3d_buf_ops;
+	exp.size = b->size;
+	exp.flags = O_RDWR;
+	exp.priv = b;
+	db = dma_buf_export(&exp);
+	if (IS_ERR(db)) {
+		hw3d_buf_free(b);
+		return PTR_ERR(db);
+	}
+	fd = dma_buf_fd(db, O_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(db);
+		return fd;
+	}
+	a.fd = fd;
+	a.offset = b->offset;
+	a.size = b->size;
+	if (copy_to_user(ua, &a, sizeof(a))) {
+		/* the fd is installed; the caller can still close it */
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static long hw3d_buf_info(struct hw3d_buf_info __user *ui)
+{
+	struct hw3d_buf_info bi;
+	struct dma_buf *db;
+	struct hw3d_buf *b;
+
+	if (copy_from_user(&bi, ui, sizeof(bi)))
+		return -EFAULT;
+	db = dma_buf_get(bi.fd);
+	if (IS_ERR(db))
+		return PTR_ERR(db);
+	if (db->ops != &hw3d_buf_ops) {
+		dma_buf_put(db);
+		return -EINVAL;
+	}
+	b = db->priv;
+	bi.region = HW3D_EBI;
+	bi.offset = b->offset;
+	bi.size = b->size;
+	dma_buf_put(db);
+	return copy_to_user(ui, &bi, sizeof(bi)) ? -EFAULT : 0;
 }
 
 static long hw3d_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -348,6 +550,10 @@ static long hw3d_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (copy_to_user((void __user *)arg, regions, sizeof(regions)))
 			return -EFAULT;
 		return 0;
+	case HW3D_ALLOC:
+		return hw3d_alloc(info, (struct hw3d_alloc __user *)arg);
+	case HW3D_BUF_INFO:
+		return hw3d_buf_info((struct hw3d_buf_info __user *)arg);
 	default:
 		return -EINVAL;
 	}
@@ -361,6 +567,42 @@ static const struct file_operations hw3d_fops = {
 	.mmap		= hw3d_mmap,
 	.unlocked_ioctl	= hw3d_ioctl,
 };
+
+static ssize_t pool_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct hw3d_info *info = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "size %zu used %ld peak %ld buffers %d failed %d cached %d\n", info->pool_size,
+			  atomic_long_read(&info->pool_used), atomic_long_read(&info->pool_peak),
+			  atomic_read(&info->pool_bufs), atomic_read(&info->pool_fails), pool_cached);
+}
+static DEVICE_ATTR_RO(pool);
+
+static int hw3d_pool_init(struct device *dev, struct hw3d_info *info)
+{
+	struct mem_region *ebi = &info->regions[HW3D_EBI];
+	size_t size = (size_t)pool_kb << 10;
+	int ret;
+
+	if (!size)
+		return 0;
+	if (size > ebi->size || size & ~PAGE_MASK)
+		return dev_err_probe(dev, -EINVAL, "pool_kb %u: not page-aligned within EBI\n", pool_kb);
+	info->pool = devm_gen_pool_create(dev, PAGE_SHIFT, -1, "hw3d-pool");
+	if (IS_ERR(info->pool))
+		return PTR_ERR(info->pool);
+	gen_pool_set_algo(info->pool, gen_pool_best_fit, NULL);
+	ret = gen_pool_add(info->pool, ebi->pbase, size, -1);
+	if (ret)
+		return ret;
+	info->pool_size = size;
+	ret = device_create_file(dev, &dev_attr_pool);
+	if (ret)
+		return ret;
+	dev_info(dev, "gralloc pool: EBI %pa + %zu KiB (GPU 0x100000), %s CPU mappings\n", &ebi->pbase,
+		 size >> 10, pool_cached ? "cached" : "write-combined");
+	return 0;
+}
 
 static int hw3d_probe(struct platform_device *pdev)
 {
@@ -407,6 +649,11 @@ static int hw3d_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "irq %d\n", info->irq);
 
+	platform_set_drvdata(pdev, info);
+	ret = hw3d_pool_init(dev, info);
+	if (ret)
+		return ret;
+
 	hw3d_info = info;
 	info->master = (struct miscdevice){ .minor = MISC_DYNAMIC_MINOR, .name = "msm_hw3dm",
 					    .fops = &hw3d_fops, .mode = 0666 };
@@ -431,6 +678,8 @@ static void hw3d_remove(struct platform_device *pdev)
 
 	misc_deregister(&info->client);
 	misc_deregister(&info->master);
+	if (info->pool)
+		device_remove_file(&pdev->dev, &dev_attr_pool);
 	timer_delete_sync(&info->revoke_timer);
 	hw3d_info = NULL;
 }

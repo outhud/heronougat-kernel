@@ -15,6 +15,10 @@ struct hw3d_region;
 #define HW3D_WAIT_FOR_REVOKE		_IO(HW3D_IOCTL_MAGIC, 0x80)
 #define HW3D_WAIT_FOR_INTERRUPT		_IO(HW3D_IOCTL_MAGIC, 0x81)
 #define HW3D_GET_REGIONS		_IOR(HW3D_IOCTL_MAGIC, 0x82, struct hw3d_region *)
+/* gralloc pool (msm_hw3d.pool_kb): a dma-buf of at least size bytes in EBI; offset = GPU address - 0x100000 */
+#define HW3D_ALLOC			_IOWR(HW3D_IOCTL_MAGIC, 0x83, struct hw3d_alloc)
+/* the EBI offset and size of a pool dma-buf (-EINVAL for any other dma-buf) */
+#define HW3D_BUF_INFO			_IOWR(HW3D_IOCTL_MAGIC, 0x84, struct hw3d_buf_info)
 
 /* mmap offset = region id in bits 31..28 */
 #define HW3D_REGION_OFFSET(id)		((((__u32)(id)) & 0xf) << 28)
@@ -34,6 +38,20 @@ struct hw3d_region {
 	unsigned long		phys;
 	unsigned long		map_offset;
 	unsigned long		len;
+};
+
+struct hw3d_alloc {
+	__u32			size;		/* in: bytes; out: rounded up to pages */
+	__u32			flags;		/* in: 0 */
+	__s32			fd;		/* out: dma-buf, O_CLOEXEC */
+	__u32			offset;		/* out: from the start of EBI */
+};
+
+struct hw3d_buf_info {
+	__s32			fd;		/* in */
+	__u32			region;		/* out: HW3D_EBI */
+	__u32			offset;		/* out */
+	__u32			size;		/* out */
 };
 
 #endif /* _UAPI_LINUX_MSM_HW3D_H */

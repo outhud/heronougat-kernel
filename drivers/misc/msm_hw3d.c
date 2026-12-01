@@ -90,6 +90,12 @@ struct hw3d_info {
 	struct file		*client_file;
 	struct task_struct	*client_task;
 
+	/* the 3D core clock runs while a client owns the GPU (clk-pcom switches HBOOT's unused clocks off at
+	 * late_initcall_sync, including grp_3d: enabling it once at probe did not survive that) */
+	struct clk		*grp;
+	struct mutex		clk_mutex;
+	bool			grp_on;
+
 	struct gen_pool		*pool;		/* EBI [0, pool_size): gralloc buffers */
 	size_t			pool_size;
 	struct gen_pool		*pool_smi;	/* SMI [0, pool_smi_size): more of them (GPU offset after EBI) */
@@ -266,7 +272,13 @@ static int hw3d_open(struct inode *inode, struct file *file)
 		kfree(data);
 		return ret;
 	}
-	pr_info("hw3d: pid %d got the gpu\n", current->group_leader->pid);
+	mutex_lock(&info->clk_mutex);
+	if (!info->grp_on) {
+		ret = clk_prepare_enable(info->grp);
+		info->grp_on = !ret;
+	}
+	mutex_unlock(&info->clk_mutex);
+	pr_info("hw3d: pid %d got the gpu%s\n", current->group_leader->pid, ret ? " (3D clock failed)" : "");
 	return 0;
 }
 
@@ -288,6 +300,7 @@ static int hw3d_release(struct inode *inode, struct file *file)
 	struct hw3d_info *info = hw3d_info;
 	struct hw3d_data *data = file->private_data;
 	unsigned long flags;
+	bool owner = false;
 
 	file->private_data = NULL;
 	if (!data->master) {
@@ -300,8 +313,17 @@ static int hw3d_release(struct inode *inode, struct file *file)
 			timer_delete(&info->revoke_timer);
 			locked_client_done(info);
 			info->client_file = NULL;
+			owner = true;
 		}
 		spin_unlock_irqrestore(&info->lock, flags);
+	}
+	if (owner) {	/* the GPU is idle without an owner: its clock off (a new owner turns it on in open) */
+		mutex_lock(&info->clk_mutex);
+		if (info->grp_on && !info->client_file) {
+			clk_disable_unprepare(info->grp);
+			info->grp_on = false;
+		}
+		mutex_unlock(&info->clk_mutex);
 	}
 	kfree(data);
 	return 0;
@@ -669,9 +691,10 @@ static int hw3d_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -ENOMEM, "cannot map %s\n", names[i]);
 		dev_info(dev, "%s: %pa, %lu KiB\n", names[i], &r->start, info->regions[i].size >> 10);
 	}
-	clk = devm_clk_get_enabled(dev, "grp");
-	if (IS_ERR(clk))
-		return dev_err_probe(dev, PTR_ERR(clk), "grp clock\n");
+	info->grp = devm_clk_get(dev, "grp");
+	if (IS_ERR(info->grp))
+		return dev_err_probe(dev, PTR_ERR(info->grp), "grp clock\n");
+	mutex_init(&info->clk_mutex);
 	clk = devm_clk_get_enabled(dev, "imem");
 	if (IS_ERR(clk))
 		return dev_err_probe(dev, PTR_ERR(clk), "imem clock\n");

@@ -12,6 +12,8 @@
  * 5 ms, high, 20 ms; soft reset (0x301A = 0x10CD); 66 ms; read 0x0000. Off: reset low, VCM power-down
  * low, pins back to the vendor "off" table (function 0 outputs), vfe_clk off.
  *
+ * With CONFIG_HERO_MSM_CAMERA it also registers the vendor driver's "msm_camera_mt9p012" device (K2).
+ *
  * hero_cam.probe=1 on the cmdline runs it once at boot; chip_id (read only) holds the result (0 = not run,
  * 0xffff = I2C failed). Writing 1 to /sys/module/hero_cam/parameters/reprobe runs it again.
  */
@@ -92,7 +94,10 @@ static int cam_write16(struct hero_cam *c, u16 reg, u16 val)
 
 static void cam_power_off(struct hero_cam *c)
 {
-	gpiod_set_value(c->reset, 0);
+	/* reset stays HIGH: since HTC's "update 20100111" the sensor's open (mt9p012_sensor_open_init) no longer
+	 * resets it and relies on the boot probe having left it out of reset; holding reset low here made every
+	 * later open fail at its first register write (s15-k2b) */
+	gpiod_set_value(c->reset, 1);
 	if (c->vcm_pwd)
 		gpiod_set_value(c->vcm_pwd, 0);
 	cam_pins(false);
@@ -141,6 +146,82 @@ out:
 	return rc;
 }
 
+/*
+ * af_scan (s15-k2: the AF actuator at 0x0c did not answer): power the sensor as cam_probe_sensor does, then list
+ * which 7-bit I2C addresses ACK a 1-byte read, with the VCM power-down pin low and then high. Addresses of the
+ * bus's known devices (touch 0x20, compass 0x1c, accelerometer 0x38, microP 0x66) are skipped.
+ */
+static void cam_scan(struct hero_cam *c, const char *tag)
+{
+	char line[160];
+	int a, n = 0;
+
+	line[0] = 0;
+	for (a = 0x08; a < 0x78; a++) {
+		u8 b;
+		struct i2c_msg m = { .addr = a, .flags = I2C_M_RD, .len = 1, .buf = &b };
+
+		if (a == 0x1c || a == 0x20 || a == 0x38 || a == 0x66)
+			continue;
+		if (i2c_transfer(c->adap, &m, 1) == 1)
+			n += scnprintf(line + n, sizeof(line) - n, " 0x%02x", a);
+	}
+	dev_info(c->dev, "af_scan %s: ACK from%s\n", tag, n ? line : " none");
+}
+
+static int af_scan_set(const char *val, const struct kernel_param *kp)
+{
+	struct hero_cam *c = the_cam;
+
+	if (!c)
+		return -ENODEV;
+	mutex_lock(&c->lock);
+	cam_pins(true);
+	clk_set_rate(c->vfe_clk, MT9P012_MCLK_HZ);
+	if (clk_prepare_enable(c->vfe_clk)) {
+		cam_pins(false);
+		mutex_unlock(&c->lock);
+		return -EIO;
+	}
+	mdelay(2);
+	gpiod_set_value(c->reset, 1);
+	mdelay(5);
+	gpiod_set_value(c->reset, 0);
+	mdelay(5);
+	gpiod_set_value(c->reset, 1);
+	mdelay(20);
+	cam_write16(c, MT9P012_REG_RESET, 0x10CC | 0x0001);
+	mdelay(66);
+	cam_write16(c, MT9P012_REG_RESET, 0x10CC);	/* streaming off, parallel on (vendor open sequence) */
+	mdelay(5);
+	cam_scan(c, "vcm-pwd low");
+	if (c->vcm_pwd) {
+		gpiod_set_value(c->vcm_pwd, 1);
+		mdelay(20);
+		dev_info(c->dev, "af_scan: GPIO 91 driven high, reads back %d\n", gpiod_get_raw_value(c->vcm_pwd));
+		cam_scan(c, "vcm-pwd high, 20 ms");
+		mdelay(200);
+		cam_scan(c, "vcm-pwd high, 220 ms");
+		/* in case HBOOT left the pin on another TLMM function: GPIO (func 0) output, then high again */
+		msm_gpio_tlmm_config(PCOM_GPIO_CFG(91, 0, PCOM_GPIO_OUTPUT, PCOM_GPIO_NO_PULL, PCOM_GPIO_2MA));
+		gpiod_set_value(c->vcm_pwd, 0);
+		mdelay(5);
+		gpiod_set_value(c->vcm_pwd, 1);
+		mdelay(50);
+		dev_info(c->dev, "af_scan: after TLMM func 0, GPIO 91 reads back %d\n",
+			 gpiod_get_raw_value(c->vcm_pwd));
+		cam_scan(c, "vcm-pwd high after TLMM, 50 ms");
+		gpiod_set_value(c->vcm_pwd, 0);
+	} else {
+		dev_info(c->dev, "af_scan: no vcm-pwd gpio\n");
+	}
+	cam_power_off(c);
+	mutex_unlock(&c->lock);
+	return 0;
+}
+static const struct kernel_param_ops af_scan_ops = { .set = af_scan_set };
+module_param_cb(af_scan, &af_scan_ops, NULL, 0200);
+
 static int reprobe_set(const char *val, const struct kernel_param *kp)
 {
 	if (!the_cam)
@@ -150,6 +231,78 @@ static int reprobe_set(const char *val, const struct kernel_param *kp)
 }
 static const struct kernel_param_ops reprobe_ops = { .set = reprobe_set };
 module_param_cb(reprobe, &reprobe_ops, NULL, 0200);
+
+#if IS_ENABLED(CONFIG_HERO_MSM_CAMERA)
+/*
+ * K2: the vendor msm camera driver (msm_camera.c + mt9p012_fox.c) binds to a "msm_camera_mt9p012" platform
+ * device whose platform data is the board's sensor info (vendor board-hero.c). The pins go through cam_pins();
+ * the sensor driver's gpio_request/gpio_direction_output on the vendor GPIO numbers end in hero_cam_gpio_set().
+ */
+#include <linux/sizes.h>
+#include "hero_compat.h"
+
+#define HERO_GPIO_VCM_PWDN	91
+#define HERO_GPIO_CAM_RST_N	92
+#define HERO_CAM_PWDN		107	/* in the vendor sensor info, unused by mt9p012_fox.c */
+
+int hero_cam_gpio_set(unsigned int gpio, int value)
+{
+	struct hero_cam *c = the_cam;
+
+	if (!c)
+		return -ENODEV;
+	if (gpio == HERO_GPIO_CAM_RST_N) {
+		gpiod_set_value(c->reset, value);
+	} else if (gpio == HERO_GPIO_VCM_PWDN && c->vcm_pwd) {
+		gpiod_set_value(c->vcm_pwd, value);
+		dev_info(c->dev, "VCM power-down pin %d -> %d\n", gpio, value);
+	} else {
+		dev_warn(c->dev, "gpio %d -> %d: not a camera pin\n", gpio, value);
+		return -EINVAL;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(hero_cam_gpio_set);
+
+static void hero_camera_gpio_on(void)
+{
+	cam_pins(true);
+}
+
+static void hero_camera_gpio_off(void)
+{
+	cam_pins(false);
+}
+
+static struct msm_camera_device_platform_data hero_camdev = {
+	.camera_gpio_on = hero_camera_gpio_on,
+	.camera_gpio_off = hero_camera_gpio_off,
+	.ioext = {
+		.mdcphy = 0xaa500000, .mdcsz = SZ_4K,	/* MSM_MDC_PHYS (CAMIF_CFG at +0; vendor mapped 1 MB) */
+		.appphy = 0xa8600000, .appsz = SZ_4K,	/* MSM_CLK_CTL_PHYS/SIZE (VFE/AXI resets) */
+	},
+};
+
+static struct msm_camera_sensor_info hero_mt9p012 = {
+	.sensor_name = "mt9p012",
+	.sensor_reset = HERO_GPIO_CAM_RST_N,
+	.sensor_pwd = HERO_CAM_PWDN,
+	.vcm_pwd = HERO_GPIO_VCM_PWDN,
+	.pdata = &hero_camdev,
+};
+
+static void hero_cam_add_sensor_device(struct device *dev)
+{
+	struct platform_device *pd;
+
+	pd = platform_device_register_data(dev, "msm_camera_mt9p012", -1, &hero_mt9p012,
+					   sizeof(hero_mt9p012));
+	if (IS_ERR(pd))
+		dev_err(dev, "msm_camera_mt9p012 device: %ld\n", PTR_ERR(pd));
+}
+#else
+static inline void hero_cam_add_sensor_device(struct device *dev) { }
+#endif
 
 static int hero_cam_probe(struct platform_device *pdev)
 {
@@ -184,14 +337,18 @@ static int hero_cam_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(c->reset), "reset gpio\n");
 	}
 	c->vcm_pwd = devm_gpiod_get_optional(dev, "vcm-pwd", GPIOD_OUT_LOW);
-	if (IS_ERR(c->vcm_pwd))
+	if (IS_ERR(c->vcm_pwd)) {
+		dev_warn(dev, "vcm-pwd gpio: %ld\n", PTR_ERR(c->vcm_pwd));
 		c->vcm_pwd = NULL;
+	}
 	platform_set_drvdata(pdev, c);
 	the_cam = c;
-	dev_info(dev, "camera: MT9P012 at 0x%02x on %s%s\n", c->addr, dev_name(&c->adap->dev),
+	dev_info(dev, "camera: MT9P012 at 0x%02x on %s, VCM pin %s%s\n", c->addr, dev_name(&c->adap->dev),
+		 c->vcm_pwd ? "yes" : "NO",
 		 probe_at_boot ? ", probing" : " (hero_cam.probe=1 to probe)");
 	if (probe_at_boot)
 		cam_probe_sensor(c);
+	hero_cam_add_sensor_device(dev);
 	return 0;
 }
 

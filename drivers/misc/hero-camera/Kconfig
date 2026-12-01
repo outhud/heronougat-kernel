@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config HERO_CAMERA
+	bool "HTC Hero camera (MT9P012 power-up and probe)"
+	depends on MACH_HERO_DT && I2C && GPIOLIB && COMMON_CLK
+	help
+	  Powers the Hero's Micron MT9P012 5 MP sensor the vendor way (camera pins through the modem's
+	  TLMM call, vfe_clk as the 24 MHz MCLK, reset GPIO 92) and reads its model id
+	  (hero_cam.probe=1). First step of the camera port (hero-art stage 15).
+
+config HERO_PMEM
+	bool "HTC Hero pmem compatibility (/dev/pmem_adsp, /dev/pmem_camera from CMA)"
+	depends on MACH_HERO_DT && DMA_CMA
+
+config HERO_MSM_CAMERA
+	bool "HTC Hero camera (MSM7x00A VFE in the ADSP, MT9P012)"
+	depends on MACH_HERO_DT && HERO_PMEM && SND_MSM7K && I2C && HERO_CAMERA
+	help
+	  The vendor 2.6.35 legacy msm camera driver (/dev/msm_camera/control0, config0, frame0; the ioctl
+	  ABI of HTC's liboemcamera.so), msm_vfe7x (VFETASK/QCAMTASK in the ADSP), msm_io7x and the
+	  MT9P012 sensor, ported to this kernel.
+
+config HERO_MSM_CAMERA_DEBUG
+	bool "HTC Hero camera: the vendor driver's debug messages (CDBG)"
+	depends on HERO_MSM_CAMERA
+	help
+	  Every control command, VFE message and frame/stats buffer in the kernel log. Diagnostics only
+	  (hero-art stage6/kernel/diag/camdebug.fragment).

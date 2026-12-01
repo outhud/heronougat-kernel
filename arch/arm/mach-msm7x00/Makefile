@@ -17,4 +17,3 @@ obj-$(CONFIG_WL1251_SDIO)	+= hero_wifi.o
 obj-$(CONFIG_HERO_ACPUCLOCK)	+= acpuclock-hero.o
 obj-$(CONFIG_HERO_VIBRATOR)	+= smd/hero-vibrator.o
 obj-$(CONFIG_HERO_CPUIDLE)	+= hero_idle.o
-obj-$(CONFIG_HERO_CAMERA)	+= hero_cam.o

@@ -114,14 +114,6 @@ config HERO_ACPUCLOCK
 	  The 3.4 M9 9b acpuclock (vendor table, rows <= 528 MHz, PLL2 never
 	  rewritten) as a cpufreq driver. hero_acpu.enable=0 leaves HBOOT's clock.
 
-config HERO_CAMERA
-	bool "HTC Hero camera (MT9P012 power-up and probe)"
-	depends on MACH_HERO_DT && I2C && GPIOLIB && COMMON_CLK
-	help
-	  Powers the Hero's Micron MT9P012 5 MP sensor the vendor way (camera pins through the modem's
-	  TLMM call, vfe_clk as the 24 MHz MCLK, reset GPIO 92) and reads its model id
-	  (hero_cam.probe=1). First step of the camera port (hero-art stage 15).
-
 config HERO_CPUIDLE
 	bool "Hero cpuidle driver (WFI; vendor caches-off WFI as an option) (LTS C8)"
 	depends on CPU_IDLE

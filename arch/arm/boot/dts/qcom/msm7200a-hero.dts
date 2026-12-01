@@ -235,14 +235,26 @@
 			sda-gpios = <&gpio 61 GPIO_ACTIVE_HIGH>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			/* camera sensor (hero-art stage 15): bound by the vendor mt9p012 i2c driver by name */
+			camera-sensor@36 {
+				compatible = "htc,mt9p012";
+				reg = <0x36>;
+			};
 		};
 
 		/* Camera (hero-art stage 15): Micron MT9P012 5 MP on the shared I2C bus at 0x36, parallel CAMIF on GPIO
 		 * 0-14, MCLK on GPIO 15 from vfe_clk (24 MHz); reset GPIO 92, VCM (autofocus) power-down GPIO 91.
-		 * MDC (CAMIF) registers at 0xaa500000. vendor board-hero.c */
-		camera@aa500000 {
+		 * The MDC (CAMIF) registers at 0xaa500000 and the VFE/AXI resets in the clock controller are claimed
+		 * by the camera driver while it is open (hero_cam.c platform data). vendor board-hero.c */
+		/* /dev/pmem_adsp and /dev/pmem_camera for the camera's frame buffers: CMA, allocated per open file
+		 * (hero-art stage 15, drivers/misc/hero-camera/hero_pmem.c) */
+		pmem {
+			compatible = "htc,hero-pmem";
+		};
+
+		camera {
 			compatible = "htc,hero-camera";
-			reg = <0xaa500000 0x1000>;
 			clocks = <&clocks 41>, <&clocks 13>, <&clocks 40>;	/* vfe_clk, mdc_clk, vfe_mdc_clk */
 			clock-names = "vfe", "mdc", "vfe_mdc";
 			reset-gpios = <&gpio 92 GPIO_ACTIVE_HIGH>;

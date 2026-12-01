@@ -48,6 +48,8 @@
 #define QDSP_MODULE_AUDPREPROCTASK	0x0106dd7c
 #define QDSP_MODULE_VFETASK		0x0106dd84	/* camera (hero-art stage 15) */
 #define QDSP_MODULE_QCAMTASK		0x0106dd8f
+#define QDSP_MODULE_JPEGTASK		0x0106dd8d
+#define QDSP_MODULE_LPMTASK		0x0106dd8e
 
 /* queue ids (vendor msm_adsp.h, 7x00 branch) */
 #define QDSP_uPAudPPCmd1Queue		10

@@ -13,6 +13,7 @@ void msm7k_adsp_put(struct msm7k_adsp_module *m);
 int msm7k_adsp_enable(struct msm7k_adsp_module *m);
 int msm7k_adsp_disable(struct msm7k_adsp_module *m);
 int msm7k_adsp_write(struct msm7k_adsp_module *m, unsigned queue, void *cmd, size_t len);
+int msm7k_adsp_set_clkrate(struct msm7k_adsp_module *m, unsigned long rate);
 #ifndef QDSP_vfeCommandQueue
 #define QDSP_vfeCommandQueue		25
 #define QDSP_vfeCommandScaleQueue	26

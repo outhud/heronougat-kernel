@@ -143,6 +143,7 @@ struct msm7k_adsp_module {
 	int open_count;
 	unsigned num_commands, num_events, num_enables;
 	const char *clk_name;		/* held while the module is open (vendor adsp_info) */
+	unsigned long clk_rate;		/* set before enabling the clock (vendor adsp_info), 0 = leave */
 	bool rpc_events;		/* also pass RTOS state events to ops->event (id ~0, vendor) */
 	struct clk *clk;
 };
@@ -154,6 +155,9 @@ static struct msm7k_adsp_module modules[] = {
 	{ .name = "AUDPREPROCTASK",	.id = QDSP_MODULE_AUDPREPROCTASK },
 	{ .name = "VFETASK",		.id = QDSP_MODULE_VFETASK, .clk_name = "vfe_clk", .rpc_events = true },
 	{ .name = "QCAMTASK",		.id = QDSP_MODULE_QCAMTASK, .rpc_events = true },
+	{ .name = "JPEGTASK",		.id = QDSP_MODULE_JPEGTASK, .clk_name = "vdc_clk", .clk_rate = 96000000,
+	  .rpc_events = true },
+	{ .name = "LPMTASK",		.id = QDSP_MODULE_LPMTASK, .rpc_events = true },
 };
 
 static struct {
@@ -296,7 +300,10 @@ int msm7k_adsp_get(const char *name, struct msm7k_adsp_module **out,
 		if (IS_ERR(m->clk)) {
 			pr_err("msm7k-adsp: %s: clock %s: %ld\n", m->name, m->clk_name, PTR_ERR(m->clk));
 			m->clk = NULL;
-		} else if (clk_prepare_enable(m->clk)) {
+		}
+		if (m->clk && m->clk_rate && clk_set_rate(m->clk, m->clk_rate))
+			pr_warn("msm7k-adsp: %s: %s at %lu Hz refused\n", m->name, m->clk_name, m->clk_rate);
+		if (m->clk && clk_prepare_enable(m->clk)) {
 			clk_put(m->clk);
 			m->clk = NULL;
 		}
@@ -403,6 +410,15 @@ int msm7k_adsp_disable(struct msm7k_adsp_module *m)
 	return rc;
 }
 EXPORT_SYMBOL_GPL(msm7k_adsp_disable);
+
+/* vendor ADSP_IOCTL_SET_CLKRATE: the module's clock (JPEGTASK: vdc_clk) */
+int msm7k_adsp_set_clkrate(struct msm7k_adsp_module *m, unsigned long rate)
+{
+	if (!m->clk)
+		return -EINVAL;
+	return clk_set_rate(m->clk, rate);
+}
+EXPORT_SYMBOL_GPL(msm7k_adsp_set_clkrate);
 
 /* ---------------- command path (any context) ---------------- */
 static int __adsp_write(struct msm7k_adsp_module *m, unsigned queue, void *cmd, size_t len)

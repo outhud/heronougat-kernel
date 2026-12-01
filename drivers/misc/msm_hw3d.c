@@ -57,6 +57,9 @@
 static unsigned int pool_kb;
 module_param(pool_kb, uint, 0444);
 MODULE_PARM_DESC(pool_kb, "KiB at the start of the EBI region exported as dma-bufs for gralloc (0: off)");
+static unsigned int pool_smi_kb;
+module_param(pool_smi_kb, uint, 0444);
+MODULE_PARM_DESC(pool_smi_kb, "KiB at the start of the SMI region added to the pool (needs the library's SMI reserve)");
 static bool pool_cached = true;
 module_param(pool_cached, bool, 0444);
 MODULE_PARM_DESC(pool_cached, "map pool buffers cached (flush on sync) instead of write-combined");
@@ -89,6 +92,8 @@ struct hw3d_info {
 
 	struct gen_pool		*pool;		/* EBI [0, pool_size): gralloc buffers */
 	size_t			pool_size;
+	struct gen_pool		*pool_smi;	/* SMI [0, pool_smi_size): more of them (GPU offset after EBI) */
+	size_t			pool_smi_size;
 	atomic_t		pool_bufs;
 	atomic_long_t		pool_used, pool_peak;
 	atomic_t		pool_fails;
@@ -351,6 +356,9 @@ static int hw3d_mmap(struct file *file, struct vm_area_struct *vma)
 	if (region == HW3D_EBI && info->pool)
 		memset_io(info->regions[region].vbase + info->pool_size, 0,
 			  info->regions[region].size - info->pool_size);
+	else if (region == HW3D_SMI && info->pool_smi)
+		memset_io(info->regions[region].vbase + info->pool_smi_size, 0,
+			  info->regions[region].size - info->pool_smi_size);
 	else if (region != HW3D_REGS)
 		memset_io(info->regions[region].vbase, 0, info->regions[region].size);
 	vma->vm_ops = &hw3d_vm_ops;
@@ -364,8 +372,16 @@ struct hw3d_buf {
 	struct hw3d_info	*info;
 	phys_addr_t		phys;
 	size_t			size;
-	u32			offset;		/* from the start of EBI: GPU address - 0x100000 */
+	u32			offset;		/* GPU address - 0x100000 (SMI follows EBI) */
+	int			region;		/* HW3D_EBI or HW3D_SMI */
 };
+
+static void __iomem *hw3d_buf_vaddr(struct hw3d_buf *b)
+{
+	struct mem_region *r = &b->info->regions[b->region];
+
+	return r->vbase + (b->phys - r->pbase);
+}
 
 static struct sg_table *hw3d_buf_map(struct dma_buf_attachment *a, enum dma_data_direction dir)
 {
@@ -418,7 +434,7 @@ static int hw3d_buf_vmap(struct dma_buf *db, struct iosys_map *map)
 {
 	struct hw3d_buf *b = db->priv;
 
-	iosys_map_set_vaddr(map, (void __force *)(b->info->regions[HW3D_EBI].vbase + b->offset));
+	iosys_map_set_vaddr(map, (void __force *)hw3d_buf_vaddr(b));
 	return 0;
 }
 
@@ -426,7 +442,7 @@ static void hw3d_buf_free(struct hw3d_buf *b)
 {
 	struct hw3d_info *info = b->info;
 
-	gen_pool_free(info->pool, b->phys, b->size);
+	gen_pool_free(b->region == HW3D_SMI ? info->pool_smi : info->pool, b->phys, b->size);
 	atomic_long_sub(b->size, &info->pool_used);
 	atomic_dec(&info->pool_bufs);
 	kfree(b);
@@ -460,21 +476,27 @@ static long hw3d_alloc(struct hw3d_info *info, struct hw3d_alloc __user *ua)
 		return -ENODEV;
 	if (copy_from_user(&a, ua, sizeof(a)))
 		return -EFAULT;
-	if (!a.size || a.size > info->pool_size || a.flags)
+	if (!a.size || a.flags & ~HW3D_ALLOC_EBI)
 		return -EINVAL;
 	b = kzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b)
 		return -ENOMEM;
 	b->info = info;
 	b->size = PAGE_ALIGN(a.size);
+	b->region = HW3D_EBI;
 	b->phys = gen_pool_alloc(info->pool, b->size);
+	if (!b->phys && info->pool_smi && !(a.flags & HW3D_ALLOC_EBI)) {
+		b->region = HW3D_SMI;
+		b->phys = gen_pool_alloc(info->pool_smi, b->size);
+	}
 	if (!b->phys) {
 		atomic_inc(&info->pool_fails);
 		kfree(b);
 		return -ENOMEM;
 	}
-	b->offset = b->phys - info->regions[HW3D_EBI].pbase;
-	memset_io(info->regions[HW3D_EBI].vbase + b->offset, 0, b->size);	/* no data from an earlier owner */
+	b->offset = b->region == HW3D_EBI ? b->phys - info->regions[HW3D_EBI].pbase :
+		    info->regions[HW3D_EBI].size + (b->phys - info->regions[HW3D_SMI].pbase);
+	memset_io(hw3d_buf_vaddr(b), 0, b->size);	/* no data from an earlier owner */
 	used = atomic_long_add_return(b->size, &info->pool_used);
 	if (used > atomic_long_read(&info->pool_peak))
 		atomic_long_set(&info->pool_peak, used);
@@ -520,7 +542,7 @@ static long hw3d_buf_info(struct hw3d_buf_info __user *ui)
 		return -EINVAL;
 	}
 	b = db->priv;
-	bi.region = HW3D_EBI;
+	bi.region = b->region;
 	bi.offset = b->offset;
 	bi.size = b->size;
 	dma_buf_put(db);
@@ -572,7 +594,8 @@ static ssize_t pool_show(struct device *dev, struct device_attribute *attr, char
 {
 	struct hw3d_info *info = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "size %zu used %ld peak %ld buffers %d failed %d cached %d\n", info->pool_size,
+	return sysfs_emit(buf, "size %zu used %ld peak %ld buffers %d failed %d cached %d\n",
+			  info->pool_size + info->pool_smi_size,
 			  atomic_long_read(&info->pool_used), atomic_long_read(&info->pool_peak),
 			  atomic_read(&info->pool_bufs), atomic_read(&info->pool_fails), pool_cached);
 }
@@ -596,6 +619,23 @@ static int hw3d_pool_init(struct device *dev, struct hw3d_info *info)
 	if (ret)
 		return ret;
 	info->pool_size = size;
+	if (pool_smi_kb) {
+		struct mem_region *smi = &info->regions[HW3D_SMI];
+		size_t ss = (size_t)pool_smi_kb << 10;
+
+		if (ss > smi->size || ss & ~PAGE_MASK)
+			return dev_err_probe(dev, -EINVAL, "pool_smi_kb %u: not page-aligned within SMI\n", pool_smi_kb);
+		info->pool_smi = devm_gen_pool_create(dev, PAGE_SHIFT, -1, "hw3d-pool-smi");
+		if (IS_ERR(info->pool_smi))
+			return PTR_ERR(info->pool_smi);
+		gen_pool_set_algo(info->pool_smi, gen_pool_best_fit, NULL);
+		ret = gen_pool_add(info->pool_smi, smi->pbase, ss, -1);
+		if (ret)
+			return ret;
+		info->pool_smi_size = ss;
+		dev_info(dev, "gralloc pool: SMI %pa + %zu KiB (GPU %#lx)\n", &smi->pbase, ss >> 10,
+			 0x100000 + info->regions[HW3D_EBI].size);
+	}
 	ret = device_create_file(dev, &dev_attr_pool);
 	if (ret)
 		return ret;

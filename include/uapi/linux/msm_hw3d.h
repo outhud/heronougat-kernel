@@ -40,16 +40,18 @@ struct hw3d_region {
 	unsigned long		len;
 };
 
+#define HW3D_ALLOC_EBI			1
+
 struct hw3d_alloc {
 	__u32			size;		/* in: bytes; out: rounded up to pages */
-	__u32			flags;		/* in: 0 */
+	__u32			flags;		/* in: 0, or HW3D_ALLOC_EBI (never from SMI: scanout) */
 	__s32			fd;		/* out: dma-buf, O_CLOEXEC */
 	__u32			offset;		/* out: from the start of EBI */
 };
 
 struct hw3d_buf_info {
 	__s32			fd;		/* in */
-	__u32			region;		/* out: HW3D_EBI */
+	__u32			region;		/* out: HW3D_EBI or HW3D_SMI */
 	__u32			offset;		/* out */
 	__u32			size;		/* out */
 };

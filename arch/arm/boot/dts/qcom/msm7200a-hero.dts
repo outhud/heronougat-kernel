@@ -253,6 +253,14 @@
 			compatible = "htc,hero-pmem";
 		};
 
+		/* the MDP's PPP blit engine for the camera preview's YCrCb -> RGB (hero-art stage 15,
+		 * drivers/misc/hero-camera/hero_ppp.c): registers shared with display@aa200000 */
+		ppp {
+			compatible = "htc,hero-ppp";
+			clocks = <&clocks 14>;
+			clock-names = "mdp";
+		};
+
 		camera {
 			compatible = "htc,hero-camera";
 			clocks = <&clocks 41>, <&clocks 13>, <&clocks 40>;	/* vfe_clk, mdc_clk, vfe_mdc_clk */

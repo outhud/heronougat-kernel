@@ -14,6 +14,7 @@ config HERO_PMEM
 config HERO_MSM_CAMERA
 	bool "HTC Hero camera (MSM7x00A VFE in the ADSP, MT9P012)"
 	depends on MACH_HERO_DT && HERO_PMEM && SND_MSM7K && I2C && HERO_CAMERA
+	select DMA_SHARED_BUFFER
 	help
 	  The vendor 2.6.35 legacy msm camera driver (/dev/msm_camera/control0, config0, frame0; the ioctl
 	  ABI of HTC's liboemcamera.so), msm_vfe7x (VFETASK/QCAMTASK in the ADSP), msm_io7x and the

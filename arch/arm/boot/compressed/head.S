@@ -289,10 +289,38 @@ not_angel:
 		 */
 		ldr	r2, [r1, #4]	@ get &_edata
 		add	r2, r2, r1	@ relocate it
+#ifdef CONFIG_ARM_APPENDED_DTB_MEM_START
+		/*
+		 * Validate against the appended DTB instead: its memory node
+		 * is authoritative (the boot loader's ATAG_MEM is not merged,
+		 * ARM_ATAG_DTB_COMPAT_IGNORE_MEM), so RAM that does not start
+		 * on a 128 MiB boundary works with an appended DTB too.
+		 */
+		ldr	r3, [r2]	@ get DTB signature
+		ldr	lr, =OF_DT_MAGIC
+		cmp	r3, lr		@ do we have a DTB there?
+		bne	2f		@ no: validate against r8 as usual
+		/*
+		 * The decompressor stack (.L_user_stack_end) lies inside an
+		 * appended DTB larger than its bss + stack (about 3.4 KiB):
+		 * C calls would overwrite the DTB's tail (strings block).
+		 * Run on 8 KiB of stack above the DTB instead.
+		 */
+		ldr	r3, [r2, #4]	@ DTB totalsize (big endian)
+		be32tocpu r3, lr
+		add	r3, r3, r2
+		add	r3, r3, #0x2000
+		bic	sp, r3, #7
+		mov	r1, r2		@ the appended DTB
+		bl	fdt_check_mem_start
+		b	1f
+2:
+#else
 		ldr	r2, [r2]	@ get DTB signature
 		ldr	r3, =OF_DT_MAGIC
 		cmp	r2, r3		@ do we have a DTB there?
 		beq	1f		@ if yes, skip validation
+#endif
 #endif /* CONFIG_ARM_APPENDED_DTB */
 
 		/*

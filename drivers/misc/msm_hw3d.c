@@ -762,3 +762,4 @@ module_platform_driver(hw3d_driver);
 
 MODULE_DESCRIPTION("MSM7x00 hw3d: userspace access to the Adreno 130 GPU");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");

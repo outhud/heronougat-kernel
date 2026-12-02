@@ -62,6 +62,7 @@
 #include <asm/kasan.h>
 
 #include "atags.h"
+#include <linux/hero_crumb.h>
 
 
 #if defined(CONFIG_FPE_NWFPE) || defined(CONFIG_FPE_FASTFPE)
@@ -1104,6 +1105,7 @@ void __init setup_arch(char **cmdline_p)
 	setup_processor();
 	if (atags_vaddr) {
 		mdesc = setup_machine_fdt(atags_vaddr);
+	hero_crumb_arg(HC_MACHINE, (unsigned long)mdesc);
 		if (mdesc)
 			memblock_reserve(__atags_pointer,
 					 fdt_totalsize(atags_vaddr));
@@ -1133,9 +1135,11 @@ void __init setup_arch(char **cmdline_p)
 	*cmdline_p = cmd_line;
 
 	early_fixmap_init();
+	hero_crumb_fixmap();
 	early_ioremap_init();
 
 	parse_early_param();
+	hero_crumb(HC_SETUP_ARCH);
 
 #ifdef CONFIG_MMU
 	early_mm_init(mdesc);
@@ -1154,7 +1158,10 @@ void __init setup_arch(char **cmdline_p)
 
 	early_ioremap_reset();
 
+	hero_crumb_pre_paging();
 	paging_init(mdesc);
+	hero_crumb(HC_PAGING_INIT);
+	hero_crumb_vectors();
 	kasan_init();
 	request_standard_resources(mdesc);
 

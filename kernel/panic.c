@@ -39,6 +39,7 @@
 #include <linux/sys_info.h>
 #include <trace/events/error_report.h>
 #include <asm/sections.h>
+#include <linux/hero_crumb.h>
 #include <kunit/test-bug.h>
 
 #define PANIC_TIMER_STEP 100
@@ -589,6 +590,7 @@ void vpanic(const char *fmt, va_list args)
 	int state = 0;
 	bool _crash_kexec_post_notifiers = crash_kexec_post_notifiers;
 
+	hero_crumb_arg(HC_PANIC, (unsigned long)__builtin_return_address(0));
 	if (panic_on_warn) {
 		/*
 		 * This thread may hit another WARN() in the panic path.

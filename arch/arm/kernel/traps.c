@@ -40,6 +40,7 @@
 #include <asm/stacktrace.h>
 #include <asm/system_misc.h>
 #include <asm/opcodes.h>
+#include <linux/hero_crumb.h>
 
 
 static const char *handler[]= {
@@ -356,7 +357,11 @@ static void oops_end(unsigned long flags, struct pt_regs *regs, int signr)
 void die(const char *str, struct pt_regs *regs, int err)
 {
 	enum bug_trap_type bug_type = BUG_TRAP_TYPE_NONE;
-	unsigned long flags = oops_begin();
+	unsigned long flags;
+
+	hero_crumb_arg(HC_OOPS, regs->ARM_pc);
+	hero_crumb_arg(HC_OOPS_LR, regs->ARM_lr);
+	flags = oops_begin();
 	int sig = SIGSEGV;
 
 	if (!user_mode(regs))

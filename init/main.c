@@ -108,6 +108,7 @@
 #include <linux/time_namespace.h>
 #include <linux/unaligned.h>
 #include <linux/vdso_datastore.h>
+#include <linux/hero_crumb.h>
 #include <net/net_namespace.h>
 
 #include <asm/io.h>
@@ -989,6 +990,7 @@ void start_kernel(void)
 	char *command_line;
 	char *after_dashes;
 
+	hero_crumb(HC_START_KERNEL);
 	set_task_stack_end_magic(&init_task);
 	smp_setup_processor_id();
 	debug_objects_early_init();
@@ -1007,6 +1009,7 @@ void start_kernel(void)
 	page_address_init();
 	pr_notice("%s", linux_banner);
 	setup_arch(&command_line);
+	hero_crumb(HC_SETUP_DONE);
 	mm_core_init_early();
 	/* Static keys and static calls are needed by LSMs */
 	jump_label_init();
@@ -1027,6 +1030,7 @@ void start_kernel(void)
 				  static_command_line, __start___param,
 				  __stop___param - __start___param,
 				  -1, -1, NULL, &unknown_bootoption);
+	hero_crumb_arg(HC_PARSE_ARGS, panic_timeout);
 	print_unknown_bootoptions();
 	if (extra_init_args)
 		parse_args("Setting extra init args", extra_init_args,
@@ -1046,7 +1050,9 @@ void start_kernel(void)
 	vfs_caches_init_early();
 	sort_main_extable();
 	trap_init();
+	hero_crumb(HC_TRAP_INIT);
 	mm_core_init();
+	hero_crumb(HC_MM_INIT);
 	maple_tree_init();
 	poking_init();
 	ftrace_init();
@@ -1060,6 +1066,7 @@ void start_kernel(void)
 	 * time - but meanwhile we still have a functioning scheduler.
 	 */
 	sched_init();
+	hero_crumb(HC_SCHED_INIT);
 
 	if (WARN(!irqs_disabled(),
 		 "Interrupts were enabled *very* early, fixing it\n"))
@@ -1092,6 +1099,7 @@ void start_kernel(void)
 	/* init some links before init_ISA_irqs() */
 	early_irq_init();
 	init_IRQ();
+	hero_crumb(HC_INIT_IRQ);
 	tick_init();
 	rcu_init_nohz();
 	timers_init();
@@ -1101,6 +1109,7 @@ void start_kernel(void)
 	vdso_setup_data_pages();
 	timekeeping_init();
 	time_init();
+	hero_crumb(HC_TIME_INIT);
 
 	/* This must be after timekeeping is initialized */
 	random_init();
@@ -1116,6 +1125,7 @@ void start_kernel(void)
 
 	early_boot_irqs_disabled = false;
 	local_irq_enable();
+	hero_crumb(HC_IRQS_ON);
 
 	kmem_cache_init_late();
 
@@ -1125,6 +1135,7 @@ void start_kernel(void)
 	 * this. But we do want output early, in case something goes wrong.
 	 */
 	console_init();
+	hero_crumb(HC_CONSOLE_INIT);
 	if (panic_later)
 		panic("Too many boot %s vars at `%s'", panic_later,
 		      panic_param);
@@ -1154,6 +1165,7 @@ void start_kernel(void)
 		late_time_init();
 	sched_clock_init();
 	calibrate_delay();
+	hero_crumb(HC_CALIBRATE);
 
 	arch_cpu_finalize_init();
 
@@ -1170,6 +1182,7 @@ void start_kernel(void)
 	dbg_late_init();
 	net_ns_init();
 	vfs_caches_init();
+	hero_crumb(HC_VFS_INIT);
 	pagecache_init();
 	signals_init();
 	seq_file_init();
@@ -1187,6 +1200,7 @@ void start_kernel(void)
 	kcsan_init();
 
 	/* Do the rest non-__init'ed, we're now alive */
+	hero_crumb(HC_REST_INIT);
 	rest_init();
 
 	/*
@@ -1359,6 +1373,7 @@ int __init_or_module do_one_initcall(initcall_t fn)
 		return -EPERM;
 
 	do_trace_initcall_start(fn);
+	hero_crumb_live((unsigned long)fn);
 	ret = fn();
 	do_trace_initcall_finish(fn, ret);
 
@@ -1437,6 +1452,7 @@ static void __init do_initcalls(void)
 	for (level = 0; level < ARRAY_SIZE(initcall_levels) - 1; level++) {
 		/* Parser modifies command_line, restore it each time */
 		strcpy(command_line, saved_command_line);
+		hero_crumb_arg(HC_INITCALL, level);
 		do_initcall_level(level, command_line);
 	}
 
@@ -1561,6 +1577,7 @@ static int __ref kernel_init(void *unused)
 	 * Wait until kthreadd is all set-up.
 	 */
 	wait_for_completion(&kthreadd_done);
+	hero_crumb(HC_KERNEL_INIT);
 
 	kernel_init_freeable();
 	/* need to finish all async __init code before freeing the memory */
@@ -1587,6 +1604,7 @@ static int __ref kernel_init(void *unused)
 
 	do_sysctl_args();
 
+	hero_crumb(HC_PRE_INIT);
 	if (ramdisk_execute_command) {
 		ret = run_init_process(ramdisk_execute_command);
 		if (!ret)

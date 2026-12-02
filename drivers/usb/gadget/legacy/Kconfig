@@ -40,9 +40,12 @@ config USB_G_HERO_ADB
 	tristate "HTC Hero adb gadget (vendor f_adb)"
 	depends on ARCH_MSM7X00 || COMPILE_TEST
 	select USB_LIBCOMPOSITE
+	select USB_U_ETHER
+	select USB_F_ECM
 	help
 	  adb-only gadget with the /dev/android_adb and /dev/android_adb_enable
-	  misc devices the stock Android 2.1 adbd uses.
+	  misc devices the stock Android 2.1 adbd uses, plus CDC-ECM USB
+	  networking in the same configuration (g_hero_adb.ecm=0: adb only).
 
 config USB_ZERO
 	tristate "Gadget Zero (DEVELOPMENT)"

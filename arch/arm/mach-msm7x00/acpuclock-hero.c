@@ -19,6 +19,12 @@
  * if the CPU has come back down by then; a lower vote applies at once. 0 = the vendor behaviour (vote with
  * the switch). ebi1_stats: raises sent, raises skipped, and the time spent voted above the 61.44 floor.
  *
+ * Overclock (hero-art D96, opt-in): hero_acpu.oc_khz=N on the cmdline adds the vendor's "OC" rows up to N kHz
+ * (576000, 614400, 652800, 691200: PLL2 L 0x1e/0x20/0x22/0x24 x 19.2 MHz, the CPU on PLL2 undivided, VDD level
+ * 6 as at 528 MHz, AHB = CPU/4). They stay out of reach until hero_acpu.oc_allow=1 (written at run time; the
+ * verify hook caps the policy at 528000 otherwise), so ondemand never meets them at boot. Unlike the vendor,
+ * PLL2 is retuned only while the CPU runs from PLL1 (480 MHz): every move into or out of an OC row goes through
+ * that row, the L value is written, then 200 us before PLL2 is used. Leaving the OC rows restores L 0x37.
  * hero_acpu.enable=0: do not register (HBOOT's clock and clk-pcom's boot-time bus vote stay as they are).
  * Counters and probes: /sys/module/hero_acpu/parameters/{cur,ebi1,pmu,n_*}.
  */
@@ -65,6 +71,7 @@ struct acpu_speed {
 	int vdd;
 	unsigned int axiclk_khz;	/* EBI1 minimum for this level */
 	short down, up;			/* steps for jumps > MAX_SPEED_DELTA_KHZ */
+	u8 pll2_l;			/* OC rows: PLL2 L value (0: the vendor 0x37) */
 };
 
 /* 3.4 M9 9b table: vendor rows 0..7 and 9, 'up' indices that pointed at removed OC rows -> 8 (528000) */
@@ -78,15 +85,47 @@ static const struct acpu_speed acpu_tbl[] = {
 /* 6*/	{ 352000, ACPU_PLL_2,    2, 2,  88000, 3, 5, 128000, 0,  8 },
 /* 7*/	{ 480000, ACPU_PLL_1,    1, 1, 120000, 3, 6, 120000, 0,  8 },
 /* 8*/	{ 528000, ACPU_PLL_2,    2, 1, 132000, 3, 6, 160000, 0, -1 },
+/* OC rows (vendor msm72xx_tbl 12/14/16/18), reached only through row 7 (acpu_set_rate) */
+/* 9*/	{ 576000, ACPU_PLL_2,    2, 0, 144000, 3, 6, 160000, 7, -1, 0x1e },
+/*10*/	{ 614400, ACPU_PLL_2,    2, 0, 153600, 3, 6, 160000, 7, -1, 0x20 },
+/*11*/	{ 652800, ACPU_PLL_2,    2, 0, 163200, 3, 6, 160000, 7, -1, 0x22 },
+/*12*/	{ 691200, ACPU_PLL_2,    2, 0, 172800, 3, 6, 160000, 7, -1, 0x24 },
 	{ 0 }
 };
+#define ROW_PLL1_480	7
+#define BASE_MAX_KHZ	528000
+#define is_oc(s)	((s)->pll2_l != 0)
 
 /* cpufreq levels = 3.4 9b (all PMU-verified there); never above 528000 */
 static struct cpufreq_frequency_table freq_table[] = {
 	{ .frequency = 176000 }, { .frequency = 245760 }, { .frequency = 264000 },
 	{ .frequency = 352000 }, { .frequency = 480000 }, { .frequency = 528000 },
+	{ .frequency = CPUFREQ_TABLE_END }, { .frequency = CPUFREQ_TABLE_END },	/* room for 4 OC rows */
+	{ .frequency = CPUFREQ_TABLE_END }, { .frequency = CPUFREQ_TABLE_END },
 	{ .frequency = CPUFREQ_TABLE_END },
 };
+#define FREQ_BASE_ROWS	6
+
+static unsigned int oc_khz;
+module_param(oc_khz, uint, 0444);
+MODULE_PARM_DESC(oc_khz, "highest overclock row in the cpufreq table (cmdline; 0 = none, as the vendor's 528000)");
+static unsigned int n_oc_in, n_oc_out;
+module_param(n_oc_in, uint, 0444);
+module_param(n_oc_out, uint, 0444);
+static unsigned int n_l_rewrite;
+module_param(n_l_rewrite, uint, 0444);
+static bool oc_allow;
+static int set_oc_allow(const char *val, const struct kernel_param *kp)
+{
+	int rc = param_set_bool(val, kp);
+
+	if (!rc)
+		cpufreq_update_policy(0);	/* re-run verify: lift or restore the 528000 cap */
+	return rc;
+}
+static const struct kernel_param_ops oc_allow_ops = { .set = set_oc_allow, .get = param_get_bool };
+module_param_cb(oc_allow, &oc_allow_ops, &oc_allow, 0644);
+MODULE_PARM_DESC(oc_allow, "1: the OC rows may be used (the policy is capped at 528000 otherwise)");
 
 static const struct acpu_speed *cur_speed;
 static DEFINE_MUTEX(acpu_lock);
@@ -171,6 +210,12 @@ static int pll_request(unsigned int id, unsigned int on)
 	else
 		n_pll_off++;
 	return rc;
+}
+
+static void pll2_set_l(u8 l)
+{
+	writel(l, clk_ctl + A11S_CLK_CTL_PLL2_OFF);
+	udelay(200);
 }
 
 static int set_vdd(int vdd)
@@ -267,22 +312,16 @@ static int get_ebi1_stats(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops ebi1_stats_ops = { .get = get_ebi1_stats };
 module_param_cb(ebi1_stats, &ebi1_stats_ops, NULL, 0444);
 
-/* vendor acpuclk_set_rate(SETRATE_CPUFREQ) */
-static int acpu_set_rate(unsigned int khz)
+/* vendor acpuclk_set_rate(SETRATE_CPUFREQ), under acpu_lock; never called across an OC boundary except to or
+ * from row 7 */
+static int switch_to(const struct acpu_speed *tgt)
 {
-	const struct acpu_speed *strt = cur_speed, *cur = cur_speed, *tgt;
+	const struct acpu_speed *strt = cur_speed, *cur = cur_speed;
 	unsigned int plls = 0, pll;
 	int rc = 0;
 
-	for (tgt = acpu_tbl; tgt->a11clk_khz; tgt++)
-		if (tgt->a11clk_khz == khz)
-			break;
-	if (!tgt->a11clk_khz)
-		return -EINVAL;
 	if (tgt == cur)
 		return 0;
-
-	mutex_lock(&acpu_lock);
 	if (strt->pll != ACPU_PLL_TCXO)
 		plls |= 1 << strt->pll;
 	if (strt->pll != tgt->pll && tgt->pll != ACPU_PLL_TCXO) {
@@ -324,6 +363,27 @@ static int acpu_set_rate(unsigned int khz)
 			}
 			plls |= 1 << cur->pll;
 		}
+		/* PLL2 rows: the L value must be the one this row expects before the CPU runs from it (an OC L with
+		 * the /2 divider is only slow; the vendor L undivided would be 1056 MHz) */
+		if (cur->pll == ACPU_PLL_2) {
+			u32 want = cur->pll2_l ? cur->pll2_l : PLL2_L_VENDOR;
+			u32 l = readl(clk_ctl + A11S_CLK_CTL_PLL2_OFF);
+
+			/* the modem programs PLL2 back to the vendor L when it turns PLL2 on from off (s13-oc2: 7 of 13
+			 * entries saw 0x37 after the request): set it again now that PLL2 is on, while the CPU still
+			 * runs from another PLL, then check once more */
+			if (l != want && cur_speed->pll != ACPU_PLL_2) {
+				pll2_set_l(want);
+				n_l_rewrite++;
+				l = readl(clk_ctl + A11S_CLK_CTL_PLL2_OFF);
+			}
+			if (l != want) {
+				pr_err("acpuclock: PLL2 L 0x%x, row %u wants 0x%x: not switching\n", l,
+				       cur->a11clk_khz, cur->pll2_l ? cur->pll2_l : PLL2_L_VENDOR);
+				rc = -EIO;
+				goto out;
+			}
+		}
 		set_div(cur);
 		cur_speed = cur;
 		n_steps++;
@@ -348,6 +408,38 @@ static int acpu_set_rate(unsigned int khz)
 	if (debug)
 		pr_info("acpuclock: %u -> %u kHz\n", strt->a11clk_khz, tgt->a11clk_khz);
 out:
+	return rc;
+}
+
+static int acpu_set_rate(unsigned int khz)
+{
+	const struct acpu_speed *tgt, *via = &acpu_tbl[ROW_PLL1_480];
+	int rc = 0;
+
+	for (tgt = acpu_tbl; tgt->a11clk_khz; tgt++)
+		if (tgt->a11clk_khz == khz)
+			break;
+	if (!tgt->a11clk_khz || (is_oc(tgt) && (!oc_allow || tgt->a11clk_khz > oc_khz)))
+		return -EINVAL;
+	mutex_lock(&acpu_lock);
+	if (tgt == cur_speed)
+		goto out;
+	if (is_oc(cur_speed)) {			/* leave the OC rows: PLL1, then PLL2 back to the vendor L */
+		rc = switch_to(via);
+		if (rc)
+			goto out;
+		pll2_set_l(PLL2_L_VENDOR);
+		n_oc_out++;
+	}
+	if (is_oc(tgt)) {			/* enter: from PLL1, retune the idle PLL2, then use it */
+		rc = switch_to(via);
+		if (rc)
+			goto out;
+		pll2_set_l(tgt->pll2_l);
+		n_oc_in++;
+	}
+	rc = switch_to(tgt);
+out:
 	mutex_unlock(&acpu_lock);
 	return rc;
 }
@@ -362,6 +454,13 @@ static unsigned int hero_cpufreq_get(unsigned int cpu)
 	return cur_speed ? cur_speed->a11clk_khz : 0;
 }
 
+static int hero_cpufreq_verify(struct cpufreq_policy_data *policy)
+{
+	if (!oc_allow)
+		cpufreq_verify_within_limits(policy, 0, BASE_MAX_KHZ);
+	return cpufreq_generic_frequency_table_verify(policy);
+}
+
 static int hero_cpufreq_init(struct cpufreq_policy *policy)
 {
 	policy->freq_table = freq_table;
@@ -370,7 +469,7 @@ static int hero_cpufreq_init(struct cpufreq_policy *policy)
 }
 
 static struct cpufreq_driver hero_cpufreq_driver = {
-	.verify		= cpufreq_generic_frequency_table_verify,
+	.verify		= hero_cpufreq_verify,
 	.target_index	= hero_cpufreq_target,
 	.get		= hero_cpufreq_get,
 	.init		= hero_cpufreq_init,
@@ -411,6 +510,16 @@ static int __init hero_acpu_init(void)
 	lpj_ref = loops_per_jiffy;
 	lpj_ref_khz = s->a11clk_khz;
 	ebi1_vote(s);
+	if (oc_khz) {
+		const struct acpu_speed *o;
+		int n = FREQ_BASE_ROWS;
+
+		for (o = acpu_tbl; o->a11clk_khz; o++)
+			if (is_oc(o) && o->a11clk_khz <= oc_khz)
+				freq_table[n++].frequency = o->a11clk_khz;
+		pr_info("acpuclock: overclock rows up to %u kHz in the table (%d), oc_allow=%d\n",
+			oc_khz, n - FREQ_BASE_ROWS, oc_allow);
+	}
 	pr_info("acpuclock: ACPU at %u kHz (vdd %d, plevel 0x%x, PLL2 L 0x%x), EBI1 %d Hz\n",
 		s->a11clk_khz, s->vdd, readl(A11S_VDD_SVS_PLEVEL), pll2_l, ebi1_hz);
 	return cpufreq_register_driver(&hero_cpufreq_driver);

@@ -284,6 +284,22 @@
 			qcom,default-endpoint = <1>;	/* Speaker */
 		};
 
+		/* Adreno 130 (ATI Imageon) 3D core, for the userspace GLES 1.x library through hw3d (hero-art
+		 * stage 6). Vendor board-hero.c: regs 0xa0000000 (1 MB), SMI GPU0 at 0 (7 MB), EBI GPU1 at
+		 * 0x25800000 (8 MB: right after this kernel's RAM, memory@19200000), INT_GRAPHICS 20.
+		 * SMI here starts at 1 MB, not 0: HBOOT stays resident at SMI 0x0-0x8ffff and the restart
+		 * chain jumps back into it (htc-hero docs/m3-evidence/3c); hw3d clears its regions when a
+		 * client maps them. hero_crumb/DBGC (0x79c000+) stay outside too.
+		 * Clocks: grp_3d (8; HBOOT leaves it on at 122.88 MHz), imem (12). */
+		gpu@a0000000 {
+			compatible = "qcom,msm7x00-hw3d";
+			reg = <0xa0000000 0x100000>, <0x00100000 0x600000>, <0x25800000 0x800000>;
+			reg-names = "regs", "smi", "ebi";
+			interrupts = <20 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clocks 8>, <&clocks 12>;
+			clock-names = "grp", "imem";
+		};
+
 		/* CSR timers: GPT at +0x00 (match IRQ 7), DGT at +0x10 (match IRQ 8 = Hero FIQ watchdog) */
 		timer@c0100000 {
 			compatible = "qcom,msm7x00-timer";

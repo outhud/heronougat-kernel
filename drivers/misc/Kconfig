@@ -568,6 +568,14 @@ config MCHP_LAN966X_PCI
 	    - lan966x-miim (MDIO_MSCC_MIIM)
 	    - lan966x-switch (LAN966X_SWITCH)
 
+config MSM_HW3D
+	tristate "MSM7x00 hw3d (Adreno 130 userspace GPU access)"
+	depends on ARM && OF
+	help
+	  Register, memory and interrupt access to the Adreno 130 (ATI Imageon) GPU of the MSM7200A for its
+	  userspace OpenGL ES 1.x library (/dev/msm_hw3dm, /dev/msm_hw3dc), with the interface of the
+	  Android 2.x kernels.
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"

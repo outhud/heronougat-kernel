@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Kept for the dmov-build.sh name; since 0021 the normal Hero DT is identical in effect. */
+#include "msm7200a-hero.dts"
+
+&dmov {
+	status = "okay";
+};
+
+&sdcc2 {
+	/* One bidirectional channel. SDCC1 deliberately has no DMA phandle. */
+	dmas = <&dmov 8 7>;
+	dma-names = "rx";
+};

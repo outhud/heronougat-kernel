@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menuconfig ARCH_MSM7X00
+	bool "Qualcomm MSM7x00A (ARM11) based boards"
+	depends on ARCH_MULTI_V6
+	depends on CPU_LITTLE_ENDIAN
+	select FIQ
+	select GENERIC_IRQ_CHIP
+	select COMMON_CLK
+	select GPIOLIB
+	select GPIOLIB_IRQCHIP
+	select ARM_AMBA
+	help
+	  Support for the Qualcomm MSM7200A/MSM7201A (ARM1136 + ARM9 modem)
+	  phones, booted by an ATAG-only boot loader with an appended DTB.
+	  Today: the HTC Hero (GSM).
+
+if ARCH_MSM7X00
+
+config MACH_HERO_DT
+	bool "HTC Hero (GSM)"
+	default y
+	help
+	  HTC Hero (MSM7200A): DT machine for the board, the restart chain
+	  (proc_comm RESET_CHIP, PS_HOLD, jump to the resident HBOOT).
+
+config HERO_CRUMB
+	bool "Hero boot breadcrumbs, restart chain and FIQ watchdog"
+	default y
+	help
+	  CRC-checked boot-stage records in SMI RAM (0x0079c000) that survive
+	  a soft restart and a chip reset, read by the 2.6.35 collector; the
+	  restart chain and the FIQ watchdog (hero_crumb.wdog=N). The Hero
+	  has no serial console: this is how a failed boot is observed.
+
+config HERO_DBGC
+	bool "Kernel log into the SMI ram_console (DBGC)"
+	depends on HERO_CRUMB
+	default y
+	help
+	  printk into the 2.6.35-style ram_console at 0x007a0000 (128 KiB,
+	  "DBGC" header, no ECC), registered from map_io. The collector reads
+	  it back after the next boot.
+
+config HERO_TLS_MIRROR
+	bool "Mirror the TLS at 0xffff0ff0 (Android <= 2.x bionic)"
+	default y
+	help
+	  The stock Android 2.1 adbd reads its TLS from 0xffff0ff0. Keep that
+	  word equal to the CP15 TLS register (thread switch + set_tls).
+
+config HERO_SMD
+	bool "SMD / SMSM shared-memory transport to the modem (vendor, 7x00A layout)"
+	default y
+	select MSM_SMD_PKG3
+	select MSM_LEGACY_7X00A_AMSS
+	help
+	  The 3.4 mach-msm smd.c (bounded waits, Hero M4/M6) on 6.x. Announces
+	  INIT|SMDINIT|RPCINIT|RUN to the modem unless hero_crumb.smsm=HEX says
+	  otherwise: without the ONCRPC router the modem crashes ~1 s later
+	  (M4 4d), so boot with hero_crumb.smsm=9 when HERO_RPCROUTER is off.
+
+config MSM_SMD_PKG3
+	bool
+
+config MSM_LEGACY_7X00A_AMSS
+	bool
+
+config ARCH_MSM7X00A
+	def_bool y
+
+config MSM_AMSS_VERSION
+	int
+	default 6355
+
+config HERO_RPCROUTER
+	bool "Vendor ONCRPC router over SMD_RPCCALL (+ dog keepalive, time remote servers)"
+	depends on HERO_SMD
+	default y
+	help
+	  port-3.4/0012 on 6.x: /dev/oncrpc/*, the in-kernel RPC client API
+	  (battery, RTC, audio, vibrator) and the two servers the modem
+	  expects (dog keepalive, time remote).
+
+config HERO_SMD_TTY
+	bool "SMD channels as ttys: /dev/smd0 = modem AT port (SMD_DS), /dev/smd27 = GPS NMEA"
+	depends on HERO_SMD && TTY
+	default y
+	help
+	  Mainline 3.4 msm_smd_tty on 6.x (Hero D11). Opt-in at run time:
+	  open() fails unless smd_tty.enable=1, so the modem's AT side is
+	  left alone on a normal boot.
+
+config HERO_BATTERY
+	bool "Hero battery / charger over RPC (htc_battery)"
+	depends on HERO_RPCROUTER && POWER_SUPPLY
+	default y
+
+config HERO_RTC
+	bool "MSM7x00A RTC over the time-remote RPC (rtc-msm7x00a)"
+	depends on HERO_RPCROUTER && RTC_CLASS
+	default y
+
+config HERO_VIBRATOR
+	bool "Hero vibrator (input force feedback over the PMIC RPC)"
+	depends on HERO_RPCROUTER && INPUT
+	select INPUT_FF_MEMLESS
+	default y
+
+config HERO_ACPUCLOCK
+	bool "Hero ARM11 clock scaling (cpufreq, 176-528 MHz, EBI1 vote per level)"
+	depends on CPU_FREQ && HERO_CRUMB
+	default y
+	help
+	  The 3.4 M9 9b acpuclock (vendor table, rows <= 528 MHz, PLL2 never
+	  rewritten) as a cpufreq driver. hero_acpu.enable=0 leaves HBOOT's clock.
+
+config HERO_CPUIDLE
+	bool "Hero cpuidle driver (WFI; vendor caches-off WFI as an option) (LTS C8)"
+	depends on CPU_IDLE
+	default y
+
+endif

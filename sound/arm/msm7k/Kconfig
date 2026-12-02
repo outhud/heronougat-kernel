@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_MSM7K
+	bool "MSM7x00A ADSP audio (AMSS 6355, HTC Hero)"
+	depends on ARCH_MSM7X00 && HERO_RPCROUTER
+	select SND_PCM
+	select FW_LOADER
+	help
+	  ALSA card for the MSM7x00A application DSP: PCM playback through
+	  AUDPP, capture through AUDREC/AUDPREPROC, and routing/volume through
+	  the modem's SND service, all over the vendor ONCRPC router. The HTC
+	  acoustic table (firmware msm7k_acoustic.bin) is handed to the modem
+	  when present. Idle unless msm7k_audio.enable=1 is on the kernel
+	  command line.

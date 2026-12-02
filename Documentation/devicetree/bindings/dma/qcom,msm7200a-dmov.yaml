@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/dma/qcom,msm7200a-dmov.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm MSM7200A applications DMOV (SDCC2 subset)
+
+maintainers:
+  - Hero port maintainers <hero@localhost>
+
+description: |
+  The original ADM/DMOV uses security-domain windows of 0x400 bytes.
+  Applications use domain 3. This binding exposes only the HTC Hero SDCC2
+  mapping, hardware channel 8 and CRCI 7, shared with other SD controllers
+  in hardware. It does not describe the later ADM3 qcom,adm controller.
+  There are no controller resets or security-domain reassignment operations.
+
+properties:
+  compatible:
+    const: qcom,msm7200a-dmov
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: adm
+
+  '#dma-cells':
+    const: 2
+    description: Hardware channel (must be 8), CRCI (must be 7).
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - '#dma-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    dma-controller@a9700000 {
+        compatible = "qcom,msm7200a-dmov";
+        reg = <0xa9700000 0x1000>;
+        interrupts = <21 4>;
+        clocks = <&clocks 1>;
+        clock-names = "adm";
+        #dma-cells = <2>;
+    };

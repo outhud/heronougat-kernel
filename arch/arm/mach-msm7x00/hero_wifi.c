@@ -11,6 +11,7 @@
  */
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/export.h>
 #include <linux/proc_fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -47,6 +48,8 @@ const u8 *hero_wifi_get_nvs(size_t *len)
 	*len = nvs_len();
 	return *len ? nvs + NVS_DATA_OFF : NULL;
 }
+/* wl1251 built as a module (the release kernel): its weak reference resolves only to an exported symbol */
+EXPORT_SYMBOL_GPL(hero_wifi_get_nvs);
 
 static const struct proc_ops cal_ops = {
 	.proc_read	= cal_read,

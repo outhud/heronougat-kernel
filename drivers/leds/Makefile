@@ -127,3 +127,4 @@ obj-y					+= blink/
 
 # Simatic LED drivers
 obj-y					+= simatic/
+obj-$(CONFIG_LEDS_HERO_MICROP)		+= leds-hero-microp.o

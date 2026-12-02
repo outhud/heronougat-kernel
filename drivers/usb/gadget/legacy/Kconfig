@@ -36,6 +36,14 @@
 
 menu "USB Gadget precomposed configurations"
 
+config USB_G_HERO_ADB
+	tristate "HTC Hero adb gadget (vendor f_adb)"
+	depends on ARCH_MSM7X00 || COMPILE_TEST
+	select USB_LIBCOMPOSITE
+	help
+	  adb-only gadget with the /dev/android_adb and /dev/android_adb_enable
+	  misc devices the stock Android 2.1 adbd uses.
+
 config USB_ZERO
 	tristate "Gadget Zero (DEVELOPMENT)"
 	select USB_LIBCOMPOSITE

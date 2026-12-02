@@ -70,6 +70,12 @@ ALT_UP_B(.L0_\@)
 
 #ifndef __ASSEMBLY__
 
+#ifdef CONFIG_HERO_TLS_MIRROR
+void hero_tls_mirror(unsigned long val);
+#else
+static inline void hero_tls_mirror(unsigned long val) { }
+#endif
+
 static inline void set_tls(unsigned long val)
 {
 	struct thread_info *thread;
@@ -91,6 +97,7 @@ static inline void set_tls(unsigned long val)
 	 * is merely redundant.
 	 */
 	barrier();
+	hero_tls_mirror(val);
 
 	if (!tls_emu) {
 		if (has_tls_reg && !defer_tls_reg_update) {

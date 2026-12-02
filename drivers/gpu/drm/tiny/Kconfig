@@ -70,12 +70,14 @@ config DRM_HERO_MDDI
 	tristate "HTC Hero MDP DMA2 / MDDI / EID panel"
 	depends on DRM && OF
 	depends on ARCH_MSM7X00 || COMPILE_TEST
+	select BACKLIGHT_CLASS_DEVICE
 	select DRM_CLIENT_SELECTION
 	select DRM_GEM_DMA_HELPER
 	select DRM_KMS_HELPER
 	help
 	  DRM driver for the HTC Hero (MSM7200A) display: full frames pushed
-	  through MDP DMA2 over the MDDI link to the EID panel's GRAM.
+	  through MDP DMA2 over the MDDI link to the EID panel's GRAM, panel
+	  sleep/wake (vendor EID sequence) and the panel CABC backlight.
 
 config DRM_PANEL_MIPI_DBI
 	tristate "DRM support for MIPI DBI compatible panels"

@@ -66,6 +66,17 @@ config DRM_GM12U320
 	 This is a KMS driver for projectors which use the GM12U320 chipset
 	 for video transfer over USB2/3, such as the Acer C120 mini projector.
 
+config DRM_HERO_MDDI
+	tristate "HTC Hero MDP DMA2 / MDDI / EID panel"
+	depends on DRM && OF
+	depends on ARCH_MSM7X00 || COMPILE_TEST
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	help
+	  DRM driver for the HTC Hero (MSM7200A) display: full frames pushed
+	  through MDP DMA2 over the MDDI link to the EID panel's GRAM.
+
 config DRM_PANEL_MIPI_DBI
 	tristate "DRM support for MIPI DBI compatible panels"
 	depends on DRM && SPI

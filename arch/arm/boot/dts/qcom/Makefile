@@ -65,3 +65,5 @@ dtb-$(CONFIG_ARCH_QCOM) += \
 
 dtb-$(CONFIG_ARCH_MSM7X00) += \
 	msm7200a-hero.dtb
+
+dtb-$(CONFIG_MSM7X00_DMOV) += msm7200a-hero-dmov.dtb

@@ -23,6 +23,7 @@
 #include <linux/uaccess.h>
 #include <linux/highmem.h>
 #include <linux/sizes.h>
+#include <linux/cacheinfo.h>
 #include <kunit/visibility.h>
 #include "binder_alloc.h"
 #include "binder_trace.h"
@@ -1406,4 +1407,55 @@ int binder_alloc_copy_from_buffer(struct binder_alloc *alloc,
 {
 	return binder_alloc_do_buffer_copy(alloc, false, buffer, buffer_offset,
 					   dest, bytes);
+}
+
+/**
+ * binder_alloc_sync_user_view() - make a buffer's contents visible to userspace
+ * @alloc: binder_alloc of the process that receives @buffer
+ * @buffer: buffer that is about to be handed to that process
+ *
+ * The driver writes buffers through the kernel mapping of each page
+ * (kmap_local_page(), the linear map on most systems). On a CPU whose data
+ * cache can alias (VIPT aliasing, such as the ARM1136 of ARMv6 phones), that
+ * mapping may have a different cache colour from the receiving process's
+ * mapping of the same page. The new data can then sit in kernel-colour lines
+ * while the process reads stale lines left at its own colour by an earlier
+ * transaction in the same page: garbled parcels. (The 2.6-era staging driver
+ * avoided this by choosing a kernel vm area with the user mapping's colour.)
+ *
+ * Write back the kernel alias and discard the user alias of every page of
+ * @buffer. Call it after the last kernel write to the buffer and before the
+ * buffer is returned to userspace. A no-op where the data cache does not alias.
+ */
+void binder_alloc_sync_user_view(struct binder_alloc *alloc,
+				 struct binder_buffer *buffer)
+{
+	unsigned long start, end, addr;
+	struct vm_area_struct *vma;
+	struct mm_struct *mm = alloc->mm;
+
+	if (!cpu_dcache_is_aliasing())
+		return;
+
+	start = buffer->user_data & PAGE_MASK;
+	end = PAGE_ALIGN(buffer->user_data +
+			 ALIGN(buffer->data_size, sizeof(void *)) +
+			 ALIGN(buffer->offsets_size, sizeof(void *)) +
+			 ALIGN(buffer->extra_buffers_size, sizeof(void *)));
+	if (!mm || !mmget_not_zero(mm))
+		return;
+	mmap_read_lock(mm);
+	vma = binder_alloc_is_mapped(alloc) ? vma_lookup(mm, start) : NULL;
+	for (addr = start; addr < end; addr += PAGE_SIZE) {
+		struct page *page;
+
+		page = alloc->pages[(addr - alloc->vm_start) >> PAGE_SHIFT];
+		if (!page)
+			continue;
+		flush_dcache_page(page);
+		if (vma && addr < vma->vm_end)
+			flush_cache_page(vma, addr, page_to_pfn(page));
+	}
+	mmap_read_unlock(mm);
+	mmput(mm);
 }

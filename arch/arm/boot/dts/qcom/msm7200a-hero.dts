@@ -51,7 +51,7 @@
 		linux,keymap = <
 			MATRIX_KEY(0, 0, KEY_BACK)	MATRIX_KEY(1, 0, KEY_VOLUMEUP)	MATRIX_KEY(2, 0, KEY_SEND)
 			MATRIX_KEY(0, 1, KEY_HOME)	MATRIX_KEY(1, 1, KEY_VOLUMEDOWN) MATRIX_KEY(2, 1, KEY_MENU)
-			MATRIX_KEY(0, 2, KEY_SEARCH)	MATRIX_KEY(2, 2, BTN_MOUSE)	/* trackball press */
+			MATRIX_KEY(0, 2, KEY_SEARCH)	MATRIX_KEY(2, 2, KEY_REPLY)	/* trackball press: KEY_REPLY, as AOSP trout */
 		>;
 		/* 6.x matrix_keypad: polarity comes from this property only; without it the
 		 * driver flips the GPIO_ACTIVE_LOW flags back to active high (L7 t1: no events) */

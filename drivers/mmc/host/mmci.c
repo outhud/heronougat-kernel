@@ -2146,6 +2146,86 @@ static irqreturn_t mmci_irq_thread(int irq, void *dev_id)
 	return host->irq_action;
 }
 
+/*
+ * MSM7x00 SDIO slot (SDCC1, the WL1251): the chip has no SDIO multi-block mode, so Wi-Fi traffic is single
+ * CMD52/CMD53s of at most 512 bytes, ~6 per packet. Waiting for each one's interrupt cost the issuing worker
+ * a sleep and a wake-up (two context switches around a 10-60 us bus transfer: ~40 % of the CPU in the
+ * scheduler, LTS B6b t3). Such short requests are finished here by polling the controller with local
+ * interrupts off (the same handler, so the interrupt cannot race it on this single CPU), as the vendor
+ * msm_sdcc's piopoll did for its FIFO: the mmc core then finds the request complete and does not sleep.
+ * Bounded at 1 ms; a request not finished by then completes through the interrupt as before.
+ */
+static bool msm7x00_sdio_poll = true;
+module_param(msm7x00_sdio_poll, bool, 0644);
+MODULE_PARM_DESC(msm7x00_sdio_poll, "SDCC1 (SDIO): finish requests of <= 512 B by polling (default on)");
+#define MSM7X00_POLL_BYTES	512
+#define MSM7X00_POLL_US		1000
+static atomic_t msm7x00_polled = ATOMIC_INIT(0), msm7x00_poll_late = ATOMIC_INIT(0);
+/* poll time per size class (us): no data, <= 64 B, > 64 B; and the slot's bus setting */
+static u32 msm7x00_poll_n[3], msm7x00_poll_us[3], msm7x00_poll_max[3];
+static unsigned int msm7x00_poll_clock, msm7x00_poll_mclk, msm7x00_poll_width;
+
+static int msm7x00_poll_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int i, n = scnprintf(buf, PAGE_SIZE, "polled=%d late=%d clock=%u mclk=%u width=%u",
+			     atomic_read(&msm7x00_polled), atomic_read(&msm7x00_poll_late),
+			     msm7x00_poll_clock, msm7x00_poll_mclk, 1 << msm7x00_poll_width);
+	static const char *const cls[3] = { "cmd", "small", "data" };
+
+	for (i = 0; i < 3; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, " %s_n=%u %s_us=%u %s_max=%u", cls[i],
+			       msm7x00_poll_n[i], cls[i], msm7x00_poll_us[i], cls[i], msm7x00_poll_max[i]);
+	return n + scnprintf(buf + n, PAGE_SIZE - n, "\n");
+}
+static const struct kernel_param_ops msm7x00_poll_stat_ops = {
+	.get = msm7x00_poll_stat_get,
+};
+module_param_cb(msm7x00_sdio_poll_stat, &msm7x00_poll_stat_ops, NULL, 0444);
+
+static irqreturn_t mmci_irq(int irq, void *dev_id);
+
+static bool msm7x00_poll_eligible(struct mmci_host *host, struct mmc_request *mrq)
+{
+	struct mmc_host *mmc = host->mmc;
+
+	return host->variant == &variant_msm7x00 && READ_ONCE(msm7x00_sdio_poll) &&
+	       (mmc->caps2 & MMC_CAP2_NO_SD) && (mmc->caps2 & MMC_CAP2_NO_MMC) && !mrq->sbc &&
+	       (!mrq->data || mrq->data->blksz * mrq->data->blocks <= MSM7X00_POLL_BYTES);
+}
+
+static void msm7x00_poll_request(struct mmci_host *host, struct mmc_request *mrq)
+{
+	ktime_t t0 = ktime_get(), end = ktime_add_us(t0, MSM7X00_POLL_US);
+	unsigned int bytes = mrq->data ? mrq->data->blksz * mrq->data->blocks : 0;
+	unsigned int c = !mrq->data ? 0 : bytes <= 64 ? 1 : 2, i = 0;
+	unsigned long flags;
+	u32 us;
+
+	atomic_inc(&msm7x00_polled);
+	msm7x00_poll_clock = host->mmc->ios.clock;
+	msm7x00_poll_width = host->mmc->ios.bus_width;
+	msm7x00_poll_mclk = host->mclk;
+	local_irq_save(flags);
+	/* only the pointer is compared: once done, the request belongs to the mmc core again */
+	while (READ_ONCE(host->mrq) == mrq) {
+		mmci_irq(0, host);
+		if (READ_ONCE(host->mrq) != mrq)
+			break;
+		/* the clock is a multi-read MMIO timer here: look at it every 16th round only */
+		if (!(++i & 15) && ktime_after(ktime_get(), end)) {
+			atomic_inc(&msm7x00_poll_late);
+			break;
+		}
+		cpu_relax();
+	}
+	local_irq_restore(flags);
+	us = ktime_us_delta(ktime_get(), t0);
+	msm7x00_poll_n[c]++;
+	msm7x00_poll_us[c] += us;
+	if (us > msm7x00_poll_max[c])
+		msm7x00_poll_max[c] = us;
+}
+
 static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct mmci_host *host = mmc_priv(mmc);
@@ -2176,6 +2256,9 @@ static void mmci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 		mmci_start_command(host, mrq->cmd, 0);
 
 	spin_unlock_irqrestore(&host->lock, flags);
+
+	if (msm7x00_poll_eligible(host, mrq))
+		msm7x00_poll_request(host, mrq);
 }
 
 static void mmci_set_max_busy_timeout(struct mmc_host *mmc)

@@ -64,6 +64,13 @@ config LEDS_KUNIT_TEST
 
 comment "LED drivers"
 
+config LEDS_HERO_MICROP
+	tristate "HTC Hero microP: LEDs, headset jack, light sensor"
+	depends on LEDS_CLASS && I2C && INPUT && IIO
+	help
+	  The Hero microcontroller at I2C 0x66 (firmware 01 0F): LEDs,
+	  the 3.5 mm jack switch and the light sensor (3.4: 0022/4002/5002).
+
 config LEDS_88PM860X
 	tristate "LED Support for Marvell 88PM860x PMIC"
 	depends on LEDS_CLASS

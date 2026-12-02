@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * HTC Hero (GSM, "hero", MSM7200A / MSM7201A), L0 skeleton.
+ *
+ * Source: docs/baseline-3.4 (memory map), docs/m4-evidence/4b (address map check),
+ *         vendor 2.6.35 board-hero.c (hero_fixup: one EBI1 bank of 198 MiB).
+ * Why:    HBOOT passes ATAGs only; this DTB is appended to the zImage. The decompressor takes the
+ *         load address from this memory node (port-lts 0001) and does not let HBOOT's ATAG_MEM
+ *         replace it (0002). The node must never cover AMSS (0x10000000-0x191fffff).
+ */
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	model = "HTC Hero (GSM)";
+	compatible = "htc,hero", "qcom,msm7200a";
+	interrupt-parent = <&vic>;
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	/* the SD card is mmc0 / mmcblk0 (as on 3.4), the WL1251 slot mmc1 */
+	aliases {
+		mmc0 = &sdcc2;
+		mmc1 = &sdcc1;
+	};
+
+	chosen {
+		/* replaced by the HBOOT ATAG cmdline (ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER) */
+		bootargs = "panic=1 nohz=off highres=off";
+	};
+
+	/* usable RAM: 0x19200000-0x257fffff (198 MiB); AMSS owns 0x10000000-0x191fffff.
+	 * R1 (2026-11-28): + 0x26000000-0x27feffff (32 MiB - 64 KiB), the vendor kernel's MDP, ADSP and camera
+	 * pmem pools (board-hero.h). Nothing on 7.3 allocates from them (KMS and the audio DSP use Linux RAM);
+	 * a 40 MiB pattern stayed intact through modem/GPS/DSP/AT/Wi-Fi work, the collector, HBOOT and two
+	 * fastboot loads (lts-evidence/R1). Left out: GPU1 pmem 0x25800000 8 MiB (hero-art's msm_hw3d) and the
+	 * M3 collector's E7F sentinel 0x27ff0000 64 KiB. mem=198M@0x19200000 restores the single bank. */
+	memory@19200000 {
+		device_type = "memory";
+		reg = <0x19200000 0x0c600000>, <0x26000000 0x01ff0000>;
+	};
+
+	/* L7: keys (port-3.4/board-hero-keypad.c = vendor keymap2_engin3) */
+	keypad {
+		compatible = "gpio-matrix-keypad";
+		row-gpios = <&gpio 42 GPIO_ACTIVE_LOW>, <&gpio 41 GPIO_ACTIVE_LOW>, <&gpio 40 GPIO_ACTIVE_LOW>;
+		col-gpios = <&gpio 35 GPIO_ACTIVE_LOW>, <&gpio 34 GPIO_ACTIVE_LOW>, <&gpio 33 GPIO_ACTIVE_LOW>;
+		linux,keymap = <
+			MATRIX_KEY(0, 0, KEY_BACK)	MATRIX_KEY(1, 0, KEY_VOLUMEUP)	MATRIX_KEY(2, 0, KEY_SEND)
+			MATRIX_KEY(0, 1, KEY_HOME)	MATRIX_KEY(1, 1, KEY_VOLUMEDOWN) MATRIX_KEY(2, 1, KEY_MENU)
+			MATRIX_KEY(0, 2, KEY_SEARCH)	MATRIX_KEY(2, 2, BTN_MOUSE)	/* trackball press */
+		>;
+		/* 6.x matrix_keypad: polarity comes from this property only; without it the
+		 * driver flips the GPIO_ACTIVE_LOW flags back to active high (L7 t1: no events) */
+		gpio-activelow;
+		col-scan-delay-us = <40>;
+		debounce-delay-ms = <20>;
+		linux,no-autorepeat;
+		wakeup-source;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		power {
+			label = "power";
+			gpios = <&gpio 20 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_END>;
+			debounce-interval = <5>;
+			wakeup-source;
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* HBOOT's ATAG list (tags_addr 0x19200100): HTC tags (panel, skuid, WL1251
+		 * calibration) are read from here after boot; keep the page intact */
+		atags@19200000 {
+			reg = <0x19200000 0x1000>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* apps "VIC" (not a PL190): 64 lines, 2 cells (line, IRQ_TYPE_*) */
+		vic: interrupt-controller@c0000000 {
+			compatible = "qcom,msm7x00-vic";
+			reg = <0xc0000000 0x1000>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		/* the modem's clock controller, through proc_comm: cell = P_* id (3.4 clock-pcom.h) */
+		clocks: clock-controller {
+			compatible = "qcom,msm7x00-pcom-clocks";
+			#clock-cells = <1>;
+		};
+
+		/* GPIO 0-121 (banks 0-5); 25 = PS_HOLD, owned by the restart chain */
+		gpio: gpio@a9200000 {
+			compatible = "qcom,msm7x00-gpio";
+			reg = <0xa9200000 0x1000>, <0xa9300000 0x1000>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-reserved-ranges = <25 1>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts = <32 IRQ_TYPE_LEVEL_HIGH>, <33 IRQ_TYPE_LEVEL_HIGH>;	/* GPIO_GROUP1/2 */
+		};
+
+		/* HSUSB: ChipIdea core (CAPLENGTH at +0x100), external ULPI PHY; INT_USB_HS = 32 + 15 */
+		usb@a0800000 {
+			compatible = "qcom,msm7x00-hsusb";
+			reg = <0xa0800000 0x400>;
+			interrupts = <47 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clocks 36>, <&clocks 37>;	/* usb_hs_clk, usb_hs_p_clk */
+			clock-names = "core", "iface";
+			phy-reset-gpios = <&gpio 100 GPIO_ACTIVE_LOW>;
+		};
+
+		/* SMD/SMSM in SMEM (0x01f00000, static map): A9_M2A_0 = SMD, A9_M2A_5 = SMSM */
+		smd {
+			compatible = "qcom,msm7x00-smd";
+			interrupts = <0 IRQ_TYPE_EDGE_RISING>, <5 IRQ_TYPE_EDGE_RISING>;
+		};
+
+		/* PMIC vregs through proc_comm (3.4 vreg.c ids); level set on enable */
+		vregs {
+			compatible = "qcom,msm7x00-pcom-vregs";
+
+			vreg_wlan: wlan {	/* WL1251 main supply: 3.0 V on the PMIC; advertised as the
+						 * 1.8 V I/O the chip's SDIO OCR quirk reports (mmc core) */
+				qcom,vreg-id = <15>;
+				qcom,pcom-mv = <3000>;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			vreg_rftx: rftx {	/* 32 kHz oscillator for WL1251 + BRF6350 */
+				qcom,vreg-id = <11>;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-always-on;
+			};
+
+			vreg_gp6: gp6 {		/* SD slot */
+				qcom,vreg-id = <23>;
+				regulator-min-microvolt = <2850000>;
+				regulator-max-microvolt = <2850000>;
+			};
+		};
+
+		/* WL1251 on SDCC1: WIFI_EN = GPIO 102 (pwrseq), IRQ = GPIO 29 rising (2002) */
+		wifi_pwrseq: wifi-pwrseq {
+			compatible = "mmc-pwrseq-simple";
+			reset-gpios = <&gpio 102 GPIO_ACTIVE_LOW>;
+			post-power-on-delay-ms = <100>;
+			power-off-delay-us = <100000>;
+		};
+
+		sdcc1: mmc@a0400000 {
+			compatible = "arm,pl18x", "arm,primecell";
+			arm,primecell-periphid = <0x00051170>;
+			reg = <0xa0400000 0x1000>;
+			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;	/* INT_SDC1_0: cmd + PIO (msm_sdcc) */
+			clocks = <&clocks 19>, <&clocks 20>;	/* sdc1_clk, sdc1_p_clk */
+			clock-names = "mclk", "apb_pclk";
+			bus-width = <4>;
+			max-frequency = <20000000>;
+			non-removable;
+			cap-power-off-card;
+			no-sd;
+			no-mmc;
+			vmmc-supply = <&vreg_wlan>;
+			mmc-pwrseq = <&wifi_pwrseq>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			wifi@1 {
+				compatible = "ti,wl1251";
+				reg = <1>;
+				interrupts-extended = <&gpio 29 IRQ_TYPE_EDGE_RISING>;
+			};
+		};
+
+		/* Old ADM: expose ONLY the vendor-proven apps SDCC2 resource. */
+		dmov: dma-controller@a9700000 {
+			compatible = "qcom,msm7200a-dmov";
+			reg = <0xa9700000 0x1000>;
+			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clocks 1>;
+			clock-names = "adm";
+			#dma-cells = <2>; /* hardware channel, CRCI */
+		};
+
+		/* microSD: SDCC2, old DMOV DMA (armmmci.msm7x00_dma=0: PIO), one IRQ; CD polled */
+		sdcc2: mmc@a0500000 {
+			compatible = "arm,pl18x", "arm,primecell";
+			arm,primecell-periphid = <0x00051170>;
+			reg = <0xa0500000 0x1000>;
+			interrupts = <26 IRQ_TYPE_LEVEL_HIGH>;	/* INT_SDC2_0: cmd + PIO (msm_sdcc) */
+			clocks = <&clocks 21>, <&clocks 22>;	/* sdc2_clk, sdc2_p_clk */
+			clock-names = "mclk", "apb_pclk";
+			bus-width = <4>;
+			max-frequency = <50000000>;
+			cap-sd-highspeed;
+			no-sdio;
+			no-mmc;
+			vmmc-supply = <&vreg_gp6>;
+			/* One bidirectional channel. SDCC1 deliberately has no DMA phandle. */
+			dmas = <&dmov 8 7>;
+			dma-names = "rx";
+			cd-gpios = <&gpio 38 GPIO_ACTIVE_LOW>;
+			broken-cd;	/* polled: a CD interrupt stormed on 3.4 (M4 4d d5) */
+		};
+
+		/* I2C (vendor i2c-msm, PIO): touch 0x20, microP 0x66, compass, accelerometer; INT_PWB_I2C = 34 */
+		i2c: i2c@a9900000 {
+			compatible = "qcom,msm7x00-i2c";
+			reg = <0xa9900000 0x1000>;
+			interrupts = <34 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clocks 9>;		/* i2c_clk */
+			clock-frequency = <100000>;
+			scl-gpios = <&gpio 60 GPIO_ACTIVE_HIGH>;
+			sda-gpios = <&gpio 61 GPIO_ACTIVE_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/* Bluetooth TI BRF6350 on UART_DM1 (M14): mainline msm_serial (PIO) + serdev hci_ll; BT_SHUTDOWN
+		 * GPIO 101; 32 kHz from the always-on "rftx" vreg; BTS firmware ti-connectivity/TIInit_*.bts */
+		serial@a0200000 {
+			compatible = "qcom,msm-uartdm-v1.1", "qcom,msm-uartdm";
+			reg = <0xa0200000 0x1000>;
+			interrupts = <45 IRQ_TYPE_LEVEL_HIGH>;	/* INT_UART1DM_IRQ */
+			clocks = <&clocks 34>, <&clocks 15>;	/* uart1dm_clk, pbus_clk (iface) */
+			clock-names = "core", "iface";
+
+			bluetooth {
+				compatible = "ti,cc2560";
+				enable-gpios = <&gpio 101 GPIO_ACTIVE_HIGH>;
+				max-speed = <115200>;
+			};
+		};
+
+		/* Display (L7): MDP DMA2 -> MDDI -> EID panel, full frames into the panel GRAM over the link
+		 * HBOOT leaves active (M7 7a/7b); mdp_clk 14, pmdh_clk 17 */
+		display@aa200000 {
+			compatible = "htc,hero-mdp-mddi";
+			reg = <0xaa200000 0x10200>, <0xaa600000 0x100>;
+			reg-names = "mdp", "pmdh";
+			clocks = <&clocks 14>, <&clocks 17>;
+			clock-names = "mdp", "pmdh";
+			/* panel TE (vsync) output: paces DMA2 (LTS A4; vendor setup_vsync, 3.4 M9 9a) */
+			te-gpios = <&gpio 97 GPIO_ACTIVE_HIGH>;
+			/* LCD_RSTz_ID1: panel reset, low = in reset (LTS C8 panel power cut, vendor
+			 * hero_mddi_eid_power); HBOOT leaves it an output, high */
+			reset-gpios = <&gpio 58 GPIO_ACTIVE_LOW>;
+		};
+
+		/* ADSP audio (LTS A1; 3.4 M12): AD5 window (control words, doorbell, DSP queues) and
+		 * INT_ADSP_A9_A11 (AMSS 6355). The modem owns the analog path: "Audio Route" picks an AMSS
+		 * SND device (vendor board-hero.c snd_endpoints_list, stock `snd` tool ids, 12-0).
+		 * No "Headset No Mic" (id 8, `snd` tool only, not in the vendor list): on the Hero it
+		 * plays nothing, only switching clicks (A2 t7); "Headset" drives plain headphones.
+		 * Idle unless msm7k_audio.enable=1. */
+		audio@ac000000 {
+			compatible = "qcom,msm7x00a-adsp-audio";
+			reg = <0xac000000 0x00d00000>;
+			interrupts = <23 IRQ_TYPE_EDGE_RISING>;
+			qcom,snd-endpoint-names = "Handset", "Speaker", "Headset", "Bluetooth",
+						  "Headset+Speaker";
+			qcom,snd-endpoint-ids = <0 1 2 3 10>;
+			qcom,default-endpoint = <1>;	/* Speaker */
+		};
+
+		/* CSR timers: GPT at +0x00 (match IRQ 7), DGT at +0x10 (match IRQ 8 = Hero FIQ watchdog) */
+		timer@c0100000 {
+			compatible = "qcom,msm7x00-timer";
+			reg = <0xc0100000 0x100>;
+			interrupts = <7 IRQ_TYPE_EDGE_RISING>;
+			interrupt-parent = <&vic>;
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,arm1136jf-s";
+			reg = <0>;
+		};
+	};
+};

@@ -339,6 +339,36 @@ static struct variant_data variant_stm32_sdmmcv3 = {
 	.init			= sdmmc_variant_init,
 };
 
+static void msm7x00_variant_init(struct mmci_host *host);
+
+/*
+ * Qualcomm MSM7x00A SDCC (HTC Hero): the PL180-derived core of the 3.4 msm_sdcc driver, PIO only
+ * (no ADM/DML DMA). Same FIFO, DATCMD and blksz << 4 data control as later Qualcomm SDCCs, but
+ * SELECT_IN is bit 14, the 4-bit bus bit is bit 10 (MCI_CLK_WIDEBUS) and open drain is MCI_OD.
+ */
+static struct variant_data variant_msm7x00 = {
+	.fifosize		= 16 * 4,
+	.fifohalfsize		= 8 * 4,
+	.clkreg			= MCI_CLK_ENABLE,
+	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA | BIT(14),
+	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
+	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
+	.cmdreg_srsp_crc	= MCI_CPSM_RESPONSE,
+	.cmdreg_srsp		= MCI_CPSM_RESPONSE,
+	.data_cmd_enable	= MCI_CPSM_QCOM_DATCMD,
+	.datalength_bits	= 16,
+	.datactrl_blocksz	= 11,
+	.datactrl_any_blocksz	= true,
+	.pwrreg_powerup		= MCI_PWR_UP,
+	.f_max			= 50000000,
+	.explicit_mclk_control	= true,
+	.qcom_fifo		= true,
+	.mmcimask1		= true,
+	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
+	.opendrain		= MCI_OD,
+	.init			= msm7x00_variant_init,
+};
+
 static struct variant_data variant_qcom = {
 	.fifosize		= 16 * 4,
 	.fifohalfsize		= 8 * 4,
@@ -1186,6 +1216,36 @@ static struct mmci_host_ops mmci_variant_ops = {
 	.get_datactrl_cfg = mmci_get_dctrl_cfg,
 };
 #endif
+
+static u32 msm7x00_get_dctrl_cfg(struct mmci_host *host)
+{
+	return MCI_DPSM_ENABLE | (host->data->blksz << 4);
+}
+
+static void msm7x00_set_clkreg(struct mmci_host *host, unsigned int desired)
+{
+	u32 clk = 0;
+
+	host->cclk = 0;
+	if (desired) {
+		host->cclk = host->mclk;	/* explicit mclk: the clock runs at the card rate */
+		clk = MCI_CLK_ENABLE | host->variant->clkreg_enable;
+	}
+	host->mmc->actual_clock = host->cclk;
+	if (host->mmc->ios.bus_width == MMC_BUS_WIDTH_4)
+		clk |= BIT(10);			/* 7x00 MCI_CLK_WIDEBUS */
+	mmci_write_clkreg(host, clk);
+}
+
+static struct mmci_host_ops msm7x00_variant_ops = {
+	.get_datactrl_cfg = msm7x00_get_dctrl_cfg,
+	.set_clkreg = msm7x00_set_clkreg,
+};
+
+static void msm7x00_variant_init(struct mmci_host *host)
+{
+	host->ops = &msm7x00_variant_ops;
+}
 
 static void mmci_variant_init(struct mmci_host *host)
 {
@@ -2590,6 +2650,11 @@ static const struct dev_pm_ops mmci_dev_pm_ops = {
 };
 
 static const struct amba_id mmci_ids[] = {
+	{	/* Qualcomm MSM7x00A SDCC (no hardware id: DT arm,primecell-periphid) */
+		.id	= 0x00051170,
+		.mask	= 0x000fffff,
+		.data	= &variant_msm7x00,
+	},
 	{
 		.id	= 0x00041180,
 		.mask	= 0xff0fffff,

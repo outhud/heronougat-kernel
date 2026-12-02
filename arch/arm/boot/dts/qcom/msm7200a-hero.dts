@@ -235,6 +235,40 @@
 			sda-gpios = <&gpio 61 GPIO_ACTIVE_HIGH>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			/* camera sensor (hero-art stage 15): bound by the vendor mt9p012 i2c driver by name */
+			camera-sensor@36 {
+				compatible = "htc,mt9p012";
+				reg = <0x36>;
+			};
+		};
+
+		/* Camera (hero-art stage 15): Micron MT9P012 5 MP on the shared I2C bus at 0x36, parallel CAMIF on GPIO
+		 * 0-14, MCLK on GPIO 15 from vfe_clk (24 MHz); reset GPIO 92, VCM (autofocus) power-down GPIO 91.
+		 * The MDC (CAMIF) registers at 0xaa500000 and the VFE/AXI resets in the clock controller are claimed
+		 * by the camera driver while it is open (hero_cam.c platform data). vendor board-hero.c */
+		/* /dev/pmem_adsp and /dev/pmem_camera for the camera's frame buffers: CMA, allocated per open file
+		 * (hero-art stage 15, drivers/misc/hero-camera/hero_pmem.c) */
+		pmem {
+			compatible = "htc,hero-pmem";
+		};
+
+		/* the MDP's PPP blit engine for the camera preview's YCrCb -> RGB (hero-art stage 15,
+		 * drivers/misc/hero-camera/hero_ppp.c): registers shared with display@aa200000 */
+		ppp {
+			compatible = "htc,hero-ppp";
+			clocks = <&clocks 14>;
+			clock-names = "mdp";
+		};
+
+		camera {
+			compatible = "htc,hero-camera";
+			clocks = <&clocks 41>, <&clocks 13>, <&clocks 40>;	/* vfe_clk, mdc_clk, vfe_mdc_clk */
+			clock-names = "vfe", "mdc", "vfe_mdc";
+			reset-gpios = <&gpio 92 GPIO_ACTIVE_HIGH>;
+			vcm-pwd-gpios = <&gpio 91 GPIO_ACTIVE_HIGH>;
+			htc,i2c-bus = <&i2c>;
+			htc,sensor-addr = <0x36>;
 		};
 
 		/* Bluetooth TI BRF6350 on UART_DM1 (M14): mainline msm_serial (PIO) + serdev hci_ll; BT_SHUTDOWN

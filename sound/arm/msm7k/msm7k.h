@@ -46,6 +46,10 @@
 #define QDSP_MODULE_AUDPPTASK		0x0106dd72
 #define QDSP_MODULE_AUDRECTASK		0x0106dd7b
 #define QDSP_MODULE_AUDPREPROCTASK	0x0106dd7c
+#define QDSP_MODULE_VFETASK		0x0106dd84	/* camera (hero-art stage 15) */
+#define QDSP_MODULE_QCAMTASK		0x0106dd8f
+#define QDSP_MODULE_JPEGTASK		0x0106dd8d
+#define QDSP_MODULE_LPMTASK		0x0106dd8e
 
 /* queue ids (vendor msm_adsp.h, 7x00 branch) */
 #define QDSP_uPAudPPCmd1Queue		10
@@ -59,22 +63,10 @@
 
 #define ADSP_MESSAGE_ID		0xffff	/* id passed to ops->event for ARM9 (RPC) events */
 
-struct msm7k_adsp_module;
-
-struct msm7k_adsp_ops {
-	/* Called in hard-IRQ context for DSP messages (getevent copies the message out; call it
-	 * once), and from the RPC thread with id ADSP_MESSAGE_ID for module state events. */
-	void (*event)(void *data, unsigned id, size_t len,
-		      void (*getevent)(void *ptr, size_t len));
-	void (*modem_event)(void *data, u32 image);
-};
-
-int msm7k_adsp_get(const char *name, struct msm7k_adsp_module **out,
-		   struct msm7k_adsp_ops *ops, void *data);
-void msm7k_adsp_put(struct msm7k_adsp_module *m);
-int msm7k_adsp_enable(struct msm7k_adsp_module *m);
-int msm7k_adsp_disable(struct msm7k_adsp_module *m);
-int msm7k_adsp_write(struct msm7k_adsp_module *m, unsigned queue, void *cmd, size_t len);
+/* struct msm7k_adsp_ops (event: hard-IRQ context for DSP messages, getevent copies the message out, call it
+ * once; from the RPC thread with id ADSP_MESSAGE_ID for module state events) and the get/put/enable/disable/
+ * write API, shared with the camera */
+#include <linux/hero_adsp.h>
 struct msm7k_audio_platform_data;
 int msm7k_adsp_init(struct device *dev, const struct msm7k_audio_platform_data *pd);	/* once */
 void msm7k_adsp_exit(void);

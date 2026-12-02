@@ -22,7 +22,9 @@
  *  - read_event_32 copied twice the length (len /= 2); fixed;
  *  - ops->event is not called on a module without ops (vendor NULL dereference);
  *  - writes are refused until a module has reported READY (vendor indexed image -1);
- *  - no wakelocks (no suspend on this kernel yet), no clocks (audio modules have none).
+ *  - no wakelocks (no suspend on this kernel yet).
+ *  - camera (hero-art stage 15): VFETASK (holds vfe_clk while open, as the vendor did) and QCAMTASK, for
+ *    the in-kernel camera driver only (no /dev/adsp, so no verify/patch code).
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -32,6 +34,7 @@
 #include <linux/io.h>
 #include <linux/sched.h>
 #include <linux/device.h>
+#include <linux/clk.h>
 #include "msm7k.h"
 
 /* ---------------- RTOS protocol (vendor adsp.h) ---------------- */
@@ -139,6 +142,10 @@ struct msm7k_adsp_module {
 	int state;
 	int open_count;
 	unsigned num_commands, num_events, num_enables;
+	const char *clk_name;		/* held while the module is open (vendor adsp_info) */
+	unsigned long clk_rate;		/* set before enabling the clock (vendor adsp_info), 0 = leave */
+	bool rpc_events;		/* also pass RTOS state events to ops->event (id ~0, vendor) */
+	struct clk *clk;
 };
 
 static struct msm7k_adsp_module modules[] = {
@@ -146,6 +153,11 @@ static struct msm7k_adsp_module modules[] = {
 	{ .name = "AUDPPTASK",		.id = QDSP_MODULE_AUDPPTASK },
 	{ .name = "AUDRECTASK",		.id = QDSP_MODULE_AUDRECTASK },
 	{ .name = "AUDPREPROCTASK",	.id = QDSP_MODULE_AUDPREPROCTASK },
+	{ .name = "VFETASK",		.id = QDSP_MODULE_VFETASK, .clk_name = "vfe_clk", .rpc_events = true },
+	{ .name = "QCAMTASK",		.id = QDSP_MODULE_QCAMTASK, .rpc_events = true },
+	{ .name = "JPEGTASK",		.id = QDSP_MODULE_JPEGTASK, .clk_name = "vdc_clk", .clk_rate = 96000000,
+	  .rpc_events = true },
+	{ .name = "LPMTASK",		.id = QDSP_MODULE_LPMTASK, .rpc_events = true },
 };
 
 static struct {
@@ -283,6 +295,19 @@ int msm7k_adsp_get(const char *name, struct msm7k_adsp_module **out,
 		m->rpc_client = NULL;
 		goto out;
 	}
+	if (m->clk_name) {
+		m->clk = clk_get(NULL, m->clk_name);
+		if (IS_ERR(m->clk)) {
+			pr_err("msm7k-adsp: %s: clock %s: %ld\n", m->name, m->clk_name, PTR_ERR(m->clk));
+			m->clk = NULL;
+		}
+		if (m->clk && m->clk_rate && clk_set_rate(m->clk, m->clk_rate))
+			pr_warn("msm7k-adsp: %s: %s at %lu Hz refused\n", m->name, m->clk_name, m->clk_rate);
+		if (m->clk && clk_prepare_enable(m->clk)) {
+			clk_put(m->clk);
+			m->clk = NULL;
+		}
+	}
 	spin_lock_irq(&adsp_cmd_lock);
 	m->ops = ops;
 	m->data = data;
@@ -331,6 +356,11 @@ void msm7k_adsp_put(struct msm7k_adsp_module *m)
 	msm_rpc_close(m->rpc_client);
 	m->rpc_client = NULL;
 	m->open_count--;
+	if (m->clk) {
+		clk_disable_unprepare(m->clk);
+		clk_put(m->clk);
+		m->clk = NULL;
+	}
 	mutex_lock(&adsp_open_lock);
 	if (--adsp_open_count == 0 && adsp.irq_enabled) {
 		disable_irq(adsp.irq);
@@ -380,6 +410,15 @@ int msm7k_adsp_disable(struct msm7k_adsp_module *m)
 	return rc;
 }
 EXPORT_SYMBOL_GPL(msm7k_adsp_disable);
+
+/* vendor ADSP_IOCTL_SET_CLKRATE: the module's clock (JPEGTASK: vdc_clk) */
+int msm7k_adsp_set_clkrate(struct msm7k_adsp_module *m, unsigned long rate)
+{
+	if (!m->clk)
+		return -EINVAL;
+	return clk_set_rate(m->clk, rate);
+}
+EXPORT_SYMBOL_GPL(msm7k_adsp_set_clkrate);
 
 /* ---------------- command path (any context) ---------------- */
 static int __adsp_write(struct msm7k_adsp_module *m, unsigned queue, void *cmd, size_t len)
@@ -669,6 +708,14 @@ static int parse_init_info(struct rpc_adsp_rtos_modem_to_app_args_t *a, int len)
 	return 0;
 }
 
+/* vendor read_event for RTOS events: event, module, image (the RPC thread is the only writer) */
+static u32 rpc_evt[3];
+
+static void read_rpc_event(void *buf, size_t len)
+{
+	memcpy(buf, rpc_evt, min(len, sizeof(rpc_evt)));
+}
+
 static void handle_mtoa(struct rpc_request_hdr *req, int len)
 {
 	struct rpc_adsp_rtos_modem_to_app_args_t *a = (void *)req;
@@ -736,6 +783,14 @@ static void handle_mtoa(struct rpc_request_hdr *req, int len)
 	send_void_reply(req->xid, RPC_ACCEPTSTAT_SUCCESS);
 	if (m->ops && m->ops->modem_event)
 		m->ops->modem_event(m->data, image);
+	/* the camera's VFE glue (msm_vfe7x.c) queues these for liboemcamera's config thread, as the vendor
+	 * adsp.c did for every module (EVENT_MSG_ID ~0, EVENT_LEN 12); audio modules keep the old behaviour */
+	if (m->ops && m->rpc_events) {
+		rpc_evt[0] = event;
+		rpc_evt[1] = module;
+		rpc_evt[2] = image;
+		m->ops->event(m->data, ~0u, sizeof(rpc_evt), read_rpc_event);
+	}
 	mutex_unlock(&m->lock);
 }
 

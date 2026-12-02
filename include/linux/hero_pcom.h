@@ -15,4 +15,5 @@ int msm_gpio_tlmm_config(unsigned int cfg);
 #define PCOM_GPIO_2MA		0
 #define PCOM_GPIO_4MA		1
 #define PCOM_GPIO_8MA		3
+#define PCOM_GPIO_16MA		7
 #endif

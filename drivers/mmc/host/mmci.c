@@ -1224,13 +1224,232 @@ static u32 msm7x00_get_dctrl_cfg(struct mmci_host *host)
 	return MCI_DPSM_ENABLE | (host->data->blksz << 4);
 }
 
+/* Opt-in until SDCC2 DMA has passed attended data-integrity testing. */
+static bool msm7x00_dma;
+module_param(msm7x00_dma, bool, 0444);
+MODULE_PARM_DESC(msm7x00_dma, "Enable experimental SDCC2 DMOV DMA (default PIO)");
+
+#ifdef CONFIG_DMA_ENGINE
+struct msm7x00_dma {
+	struct dma_chan *chan;
+	struct dma_async_tx_descriptor *desc;
+	dma_cookie_t cookie;
+	bool mapped;
+	bool failed;
+};
+
+static atomic_t msm7x00_dma_used = ATOMIC_INIT(0);
+static atomic_t msm7x00_pio_used = ATOMIC_INIT(0);
+static atomic_t msm7x00_dma_failed = ATOMIC_INIT(0);
+
+static int msm7x00_dma_stat_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "dma=%d pio=%d errors=%d\n",
+		atomic_read(&msm7x00_dma_used), atomic_read(&msm7x00_pio_used),
+		atomic_read(&msm7x00_dma_failed));
+}
+static const struct kernel_param_ops msm7x00_dma_stat_ops = {
+	.get = msm7x00_dma_stat_get,
+};
+module_param_cb(msm7x00_dma_stat, &msm7x00_dma_stat_ops, NULL, 0444);
+
+static int msm7x00_dma_setup(struct mmci_host *host)
+{
+	struct msm7x00_dma *dma;
+	struct dma_chan *chan;
+
+	/* Only the external card: Wi-Fi shares channel 8 and must remain PIO. */
+	if (host->phybase != 0xa0500000 ||
+	    !of_find_property(mmc_dev(host->mmc)->of_node, "dmas", NULL))
+		return -ENODEV;
+	dma = devm_kzalloc(mmc_dev(host->mmc), sizeof(*dma), GFP_KERNEL);
+	if (!dma)
+		return -ENOMEM;
+	chan = dma_request_chan(mmc_dev(host->mmc), "rx");
+	if (IS_ERR(chan)) {
+		dev_warn(mmc_dev(host->mmc), "SDCC2 DMA unavailable (%ld), using PIO\n",
+			 PTR_ERR(chan));
+		return PTR_ERR(chan);
+	}
+	/* Abort below relies on this provider proving hardware quiescence inline. */
+	if (!of_device_is_compatible(chan->device->dev->of_node,
+				     "qcom,msm7200a-dmov")) {
+		dma_release_channel(chan);
+		return -EINVAL;
+	}
+	dma->chan = chan;
+	host->dma_priv = dma;
+	/* The provider has a 32-bit bus and a bounded segment/command size. */
+	host->mmc->max_seg_size = min(host->mmc->max_seg_size,
+				     dma_get_max_seg_size(chan->device->dev));
+	dev_info(mmc_dev(host->mmc), "experimental SDCC2 DMA via %s\n",
+		 dma_chan_name(chan));
+	return 0;
+}
+
+static void msm7x00_dma_unmap(struct mmci_host *host)
+{
+	struct msm7x00_dma *dma = host->dma_priv;
+	struct mmc_data *data = host->data;
+
+	if (!dma->mapped)
+		return;
+	dma_unmap_sg(dma->chan->device->dev, data->sg, data->sg_len,
+		     mmc_get_dma_dir(data));
+	dma->mapped = false;
+	dma->desc = NULL;
+	host->dma_in_progress = false;
+}
+
+static void msm7x00_dma_abort(struct mmci_host *host)
+{
+	struct msm7x00_dma *dma = host->dma_priv;
+
+	if (!dma->mapped)
+		return;
+	/* Stop peripheral requests before aborting its outstanding DMA. */
+	mmci_write_datactrlreg(host, 0);
+	if (dmaengine_terminate_all(dma->chan))
+		/* Mapping and descriptor memory remain owned by ADM until restart. */
+		panic("Hero SDCC2 DMA did not quiesce; retaining mappings");
+	dma->failed = true; /* Retain PIO for the rest of this boot after an abort. */
+	atomic_inc(&msm7x00_dma_failed);
+	msm7x00_dma_unmap(host);
+}
+
+static void msm7x00_dma_release(struct mmci_host *host)
+{
+	struct msm7x00_dma *dma = host->dma_priv;
+
+	if (!dma)
+		return;
+	msm7x00_dma_abort(host);
+	dma_release_channel(dma->chan);
+	host->dma_priv = NULL;
+}
+
+static int msm7x00_dma_prep(struct mmci_host *host, struct mmc_data *data,
+			   bool next)
+{
+	struct msm7x00_dma *dma = host->dma_priv;
+	struct dma_slave_config conf = {
+		.src_addr = host->phybase + MMCIFIFO,
+		.dst_addr = host->phybase + MMCIFIFO,
+		.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+		.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES,
+		.src_maxburst = 16,
+		.dst_maxburst = 16,
+	};
+	struct scatterlist *sg;
+	unsigned int i, sum = 0, total = data->blksz * data->blocks;
+	int nents;
+
+	/* No prerequest overlap on the single shared SD channel. */
+	if (next || !host->use_dma)
+		return -EINVAL;
+	if (WARN_ON_ONCE(dma->mapped))
+		panic("Hero SDCC2 mapping still owned by DMA");
+	if (dma->failed || total <= 64 || total % 64 || total > 65472 || !data->sg_len || data->sg_len > 128)
+		goto pio;
+	/* Reject before mapping when possible. Recheck DMA segments in provider. */
+	for_each_sg(data->sg, sg, data->sg_len, i) {
+		if ((sg->offset % dma_get_cache_alignment()) || !sg->length ||
+		    sg->length % 64 || sg->length > total - sum)
+			goto pio;
+		sum += sg->length;
+	}
+	if (sum != total)
+		goto pio;
+	conf.direction = data->flags & MMC_DATA_READ ? DMA_DEV_TO_MEM : DMA_MEM_TO_DEV;
+	if (dmaengine_slave_config(dma->chan, &conf))
+		goto pio;
+	nents = dma_map_sg(dma->chan->device->dev, data->sg, data->sg_len,
+			   mmc_get_dma_dir(data));
+	if (!nents)
+		goto pio;
+	dma->mapped = true;
+	dma->desc = dmaengine_prep_slave_sg(dma->chan, data->sg, nents,
+					  conf.direction, DMA_CTRL_ACK);
+	if (!dma->desc) {
+		msm7x00_dma_unmap(host);
+		goto pio;
+	}
+	return 0;
+pio:
+	atomic_inc(&msm7x00_pio_used);
+	return -EINVAL;
+}
+
+static int msm7x00_dma_start(struct mmci_host *host, unsigned int *datactrl)
+{
+	struct msm7x00_dma *dma = host->dma_priv;
+
+	dma->cookie = dmaengine_submit(dma->desc);
+	dma->desc = NULL;
+	if (dma_submit_error(dma->cookie)) {
+		/* No command issued; cancellation must precede any PIO fallback. */
+		msm7x00_dma_abort(host);
+		atomic_inc(&msm7x00_pio_used);
+		return -EIO;
+	}
+	host->dma_in_progress = true;
+	dma_async_issue_pending(dma->chan);
+	atomic_inc(&msm7x00_dma_used);
+	*datactrl |= MCI_DPSM_DMAENABLE;
+	return 0;
+}
+
+static void msm7x00_dma_finalize(struct mmci_host *host, struct mmc_data *data)
+{
+	struct msm7x00_dma *dma = host->dma_priv;
+	enum dma_status status;
+	unsigned int i;
+
+	if (data->error)
+		data->bytes_xfered = 0;
+	if (!dma->mapped)
+		return;
+	/* DATAEND alone does not prove ADM stopped accessing host memory. */
+	for (i = 0; i < 100; i++) {
+		status = dmaengine_tx_status(dma->chan, dma->cookie, NULL);
+		if (status != DMA_IN_PROGRESS)
+			break;
+		udelay(10);
+	}
+	if (status != DMA_COMPLETE ||
+	    readl(host->base + MMCISTATUS) & MCI_RXDATAAVLBLMASK) {
+		data->error = status == DMA_IN_PROGRESS ? -ETIMEDOUT : -EIO;
+		data->bytes_xfered = 0;
+		msm7x00_dma_abort(host);
+		return;
+	}
+	msm7x00_dma_unmap(host);
+}
+#endif
+
 static struct mmci_host_ops msm7x00_variant_ops = {
 	.get_datactrl_cfg = msm7x00_get_dctrl_cfg,
 };
 
+#ifdef CONFIG_DMA_ENGINE
+static struct mmci_host_ops msm7x00_dma_ops = {
+	.get_datactrl_cfg = msm7x00_get_dctrl_cfg,
+	.prep_data = msm7x00_dma_prep,
+	.dma_setup = msm7x00_dma_setup,
+	.dma_release = msm7x00_dma_release,
+	.dma_start = msm7x00_dma_start,
+	.dma_finalize = msm7x00_dma_finalize,
+	.dma_error = msm7x00_dma_abort,
+};
+#endif
+
 static void msm7x00_variant_init(struct mmci_host *host)
 {
 	host->ops = &msm7x00_variant_ops;
+#ifdef CONFIG_DMA_ENGINE
+	if (msm7x00_dma)
+		host->ops = &msm7x00_dma_ops;
+#endif
 }
 
 static void mmci_variant_init(struct mmci_host *host)
@@ -1484,7 +1703,8 @@ mmci_data_irq(struct mmci_host *host, struct mmc_data *data,
 				success = 0;
 			data->error = -EIO;
 		}
-		data->bytes_xfered = round_down(success, data->blksz);
+		data->bytes_xfered = host->variant == &variant_msm7x00 ? 0 :
+			round_down(success, data->blksz);
 	}
 
 	if (status & MCI_DATABLOCKEND)

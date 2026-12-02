@@ -1500,6 +1500,15 @@ config ARM_ATAG_DTB_COMPAT
 	  bootloaders, this option allows zImage to extract the information
 	  from the ATAG list and store it at run time into the appended DTB.
 
+config ARM_ATAG_DTB_COMPAT_IGNORE_MEM
+	bool "Keep the appended DTB's memory node (ignore ATAG_MEM)"
+	depends on ARM_ATAG_DTB_COMPAT
+	help
+	  Do not replace /memory with the boot loader's ATAG_MEM tags: take
+	  only the command line and initrd from the ATAGs. For boards whose
+	  boot loader reports memory that the kernel must not use (e.g. HTC
+	  Hero: the modem owns RAM directly below the kernel).
+
 choice
 	prompt "Kernel command line type"
 	depends on ARM_ATAG_DTB_COMPAT

@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 menu "IRQ chip support"
 
+config MSM7X00_VIC
+	bool "Qualcomm MSM7x00A interrupt controller" if COMPILE_TEST
+	depends on ARCH_MSM7X00 || COMPILE_TEST
+	default ARCH_MSM7X00
+	select IRQ_DOMAIN
+	help
+	  The 64-line apps interrupt controller of the MSM7200A/7201A.
+
 config IRQCHIP
 	def_bool y
 	depends on (OF_IRQ || ACPI_GENERIC_GSI)

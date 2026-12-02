@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 menu "Clock Source drivers"
+
+config MSM7X00_TIMER
+	bool "Qualcomm MSM7x00A GPT/DGT timers" if COMPILE_TEST
+	depends on ARCH_MSM7X00 || COMPILE_TEST
+	default ARCH_MSM7X00
+	select TIMER_OF
+	select CLKSRC_MMIO
+	help
+	  GPT one-shot clockevent (32768 Hz) and DGT clocksource of the MSM7200A.
 	depends on GENERIC_CLOCKEVENTS
 
 config TIMER_OF

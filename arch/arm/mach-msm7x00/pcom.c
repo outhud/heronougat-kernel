@@ -96,3 +96,4 @@ int msm_gpio_tlmm_config(unsigned int cfg)
 {
 	return msm_proc_comm(PCOM_RPC_GPIO_TLMM_CONFIG_EX, &cfg, NULL);
 }
+EXPORT_SYMBOL_GPL(msm_gpio_tlmm_config);

@@ -33,6 +33,13 @@ config AK8974
 	  To compile this driver as a module, choose M here: the module
 	  will be called ak8974.
 
+config AK8973
+	tristate "Asahi Kasei AK8973 3-axis compass"
+	depends on I2C && GPIOLIB
+	help
+	  The AK8973 magnetometer of the HTC Hero (I2C 0x1c), 3.4 port
+	  (port-3.4/m13/5001): raw axes, offset DAC (calibbias), gain.
+
 config AK8975
 	tristate "Asahi Kasei AK8975 3-Axis Magnetometer"
 	depends on I2C

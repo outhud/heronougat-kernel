@@ -88,11 +88,28 @@ out:
 	return ret;
 }
 
+/* a board that keeps the calibration elsewhere (HTC Hero: an HBOOT ATAG) provides it here */
+const u8 *hero_wifi_get_nvs(size_t *len) __weak;
+
 static int wl1251_fetch_nvs(struct wl1251 *wl)
 {
 	const struct firmware *fw;
 	struct device *dev = wiphy_dev(wl->hw->wiphy);
 	int ret;
+
+	if (hero_wifi_get_nvs) {
+		size_t len = 0;
+		const u8 *nvs = hero_wifi_get_nvs(&len);
+
+		if (nvs && len && !(len % 4)) {
+			wl->nvs = kmemdup(nvs, len, GFP_KERNEL);
+			if (!wl->nvs)
+				return -ENOMEM;
+			wl->nvs_len = len;
+			wl1251_info("nvs from the board (%zu bytes)", len);
+			return 0;
+		}
+	}
 
 	ret = request_firmware(&fw, WL1251_NVS_NAME, dev);
 
@@ -1653,7 +1670,8 @@ EXPORT_SYMBOL_GPL(wl1251_alloc_hw);
 
 int wl1251_free_hw(struct wl1251 *wl)
 {
-	ieee80211_unregister_hw(wl->hw);
+	if (wl->mac80211_registered)	/* probe error paths come here before registration */
+		ieee80211_unregister_hw(wl->hw);
 
 	wl1251_debugfs_exit(wl);
 

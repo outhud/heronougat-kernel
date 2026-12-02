@@ -55,12 +55,11 @@ config QCOM_HIDMA
 	  purpose slave DMA.
 
 config MSM7X00_DMOV
-	bool "MSM7200A applications DMOV (experimental SDCC2 only)"
+	bool "MSM7200A applications DMOV (SDCC2 only)"
 	depends on ARCH_MSM7X00 && OF && !CPU_BIG_ENDIAN
 	select DMA_ENGINE
 	select DMA_VIRTUAL_CHANNELS
 	help
 	  Old-generation ADM/DMOV dmaengine provider for the HTC Hero external
 	  microSD controller. Exposes only channel 8 / CRCI 7. The mmci client
-	  additionally requires armmmci.msm7x00_dma=1; otherwise it retains PIO.
-	  First hardware boot requires attended data-integrity testing.
+	  uses it by default; armmmci.msm7x00_dma=0 selects PIO.

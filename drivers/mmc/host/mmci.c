@@ -1224,10 +1224,14 @@ static u32 msm7x00_get_dctrl_cfg(struct mmci_host *host)
 	return MCI_DPSM_ENABLE | (host->data->blksz << 4);
 }
 
-/* Opt-in until SDCC2 DMA has passed attended data-integrity testing. */
-static bool msm7x00_dma;
+/*
+ * On by default since the attended integrity, write and Android trials of
+ * 2026-11-23; armmmci.msm7x00_dma=0 keeps the old PIO path. Only hosts with a
+ * "dmas" property (SDCC2) use it.
+ */
+static bool msm7x00_dma = true;
 module_param(msm7x00_dma, bool, 0444);
-MODULE_PARM_DESC(msm7x00_dma, "Enable experimental SDCC2 DMOV DMA (default PIO)");
+MODULE_PARM_DESC(msm7x00_dma, "SDCC2 DMOV DMA (default on; 0 = PIO)");
 
 #ifdef CONFIG_DMA_ENGINE
 struct msm7x00_dma {

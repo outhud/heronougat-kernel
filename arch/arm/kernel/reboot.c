@@ -13,6 +13,7 @@
 #include <asm/system_misc.h>
 
 #include "reboot.h"
+#include <linux/hero_crumb.h>
 
 typedef void (*phys_reset_t)(unsigned long, bool);
 
@@ -137,6 +138,10 @@ void machine_restart(char *cmd)
 	smp_send_stop();
 
 	do_kernel_restart(cmd);
+
+	/* Hero: no restart handler registered yet (before paging_init): restart chain */
+	hero_crumb_arg(HC_RESTART, 0xdead);
+	hero_crumb_jump0();
 
 	/* Give a grace period for failure to restart of 1s */
 	mdelay(1000);

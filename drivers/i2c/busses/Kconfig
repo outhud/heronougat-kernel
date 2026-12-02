@@ -923,6 +923,13 @@ config I2C_MT7621
 	  Say Y here to include support for I2C controller in the
 	  MediaTek MT7621/MT7628 SoCs.
 
+config I2C_MSM7X00
+	tristate "Qualcomm MSM7x00A I2C controller (vendor i2c-msm)"
+	depends on ARCH_MSM7X00 || COMPILE_TEST
+	help
+	  The I2C controller of the MSM7200A/7201A (HTC Hero), PIO, from the
+	  vendor 2.6.35 driver (bounded waits, bus recovery on GPIO 60/61).
+
 config I2C_MV64XXX
 	tristate "Marvell mv64xxx I2C Controller"
 	depends on PLAT_ORION || ARCH_SUNXI || ARCH_MVEBU || COMPILE_TEST

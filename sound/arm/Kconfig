@@ -18,4 +18,6 @@ config SND_ARMAACI
 	select SND_PCM
 	select SND_AC97_CODEC
 
+source "sound/arm/msm7k/Kconfig"
+
 endif	# SND_ARM

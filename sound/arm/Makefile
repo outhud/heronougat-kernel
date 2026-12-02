@@ -5,3 +5,5 @@
 
 obj-$(CONFIG_SND_ARMAACI)	+= snd-aaci.o
 snd-aaci-y			:= aaci.o
+
+obj-$(CONFIG_SND_MSM7K)		+= msm7k/

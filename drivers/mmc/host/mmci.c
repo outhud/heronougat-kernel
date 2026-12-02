@@ -343,14 +343,17 @@ static void msm7x00_variant_init(struct mmci_host *host);
 
 /*
  * Qualcomm MSM7x00A SDCC (HTC Hero): the PL180-derived core of the 3.4 msm_sdcc driver, PIO only
- * (no ADM/DML DMA). Same FIFO, DATCMD and blksz << 4 data control as later Qualcomm SDCCs, but
- * SELECT_IN is bit 14, the 4-bit bus bit is bit 10 (MCI_CLK_WIDEBUS) and open drain is MCI_OD.
+ * (no ADM/DML DMA). Same clock bits as the later Qualcomm SDCCs (msm_sdcc set_ios writes FLOWENA
+ * bit 12, feedback clock bit 15, WIDEBUS 2 << 10 = 4-bit), same FIFO, DATCMD and blksz << 4 data
+ * control; but PIO interrupts are signalled in MASK0 on the command line (msm_sdcc requests its PIO
+ * handler on the cmd IRQ): no MASK1, single IRQ. Open drain is MCI_OD.
  */
 static struct variant_data variant_msm7x00 = {
 	.fifosize		= 16 * 4,
 	.fifohalfsize		= 8 * 4,
 	.clkreg			= MCI_CLK_ENABLE,
-	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA | BIT(14),
+	.clkreg_enable		= MCI_QCOM_CLK_FLOWENA |
+				  MCI_QCOM_CLK_SELECT_IN_FBCLK,
 	.cmdreg_cpsm_enable	= MCI_CPSM_ENABLE,
 	.cmdreg_lrsp_crc	= MCI_CPSM_RESPONSE | MCI_CPSM_LONGRSP,
 	.cmdreg_srsp_crc	= MCI_CPSM_RESPONSE,
@@ -363,7 +366,6 @@ static struct variant_data variant_msm7x00 = {
 	.f_max			= 50000000,
 	.explicit_mclk_control	= true,
 	.qcom_fifo		= true,
-	.mmcimask1		= true,
 	.irq_pio_mask		= MCI_IRQ_PIO_MASK,
 	.opendrain		= MCI_OD,
 	.init			= msm7x00_variant_init,
@@ -1222,24 +1224,8 @@ static u32 msm7x00_get_dctrl_cfg(struct mmci_host *host)
 	return MCI_DPSM_ENABLE | (host->data->blksz << 4);
 }
 
-static void msm7x00_set_clkreg(struct mmci_host *host, unsigned int desired)
-{
-	u32 clk = 0;
-
-	host->cclk = 0;
-	if (desired) {
-		host->cclk = host->mclk;	/* explicit mclk: the clock runs at the card rate */
-		clk = MCI_CLK_ENABLE | host->variant->clkreg_enable;
-	}
-	host->mmc->actual_clock = host->cclk;
-	if (host->mmc->ios.bus_width == MMC_BUS_WIDTH_4)
-		clk |= BIT(10);			/* 7x00 MCI_CLK_WIDEBUS */
-	mmci_write_clkreg(host, clk);
-}
-
 static struct mmci_host_ops msm7x00_variant_ops = {
 	.get_datactrl_cfg = msm7x00_get_dctrl_cfg,
-	.set_clkreg = msm7x00_set_clkreg,
 };
 
 static void msm7x00_variant_init(struct mmci_host *host)

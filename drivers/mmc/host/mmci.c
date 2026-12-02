@@ -2681,6 +2681,15 @@ static int mmci_probe(struct amba_device *dev,
 	 * the maximum request size.
 	 */
 	mmc->max_blk_count = mmc->max_req_size >> variant->datactrl_blocksz;
+	/*
+	 * MSM7x00 SDCC: the 16-bit length counts bytes, and SD block I/O uses
+	 * 512-byte blocks, so 127 blocks fit; the shift above assumes 2048-byte
+	 * blocks and caps every request at 31 blocks (15.5 KiB). Card slots only
+	 * (no-sdio): the SDIO helper sizes transfers from max_blk_count with the
+	 * function's block size and does not recheck max_req_size.
+	 */
+	if (variant == &variant_msm7x00 && (mmc->caps2 & MMC_CAP2_NO_SDIO))
+		mmc->max_blk_count = mmc->max_req_size / 512;
 
 	spin_lock_init(&host->lock);
 

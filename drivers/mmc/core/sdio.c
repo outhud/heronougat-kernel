@@ -800,6 +800,20 @@ try_again:
 			mmc_set_timing(card->host, MMC_TIMING_SD_HS);
 		}
 
+		/*
+		 * A non-standard card may still take the bus width write: the
+		 * wl1251 quirk sets wide_bus, and the vendor kernels switch the
+		 * WL1251 to 4 bits the same way (HTC Hero: 1-bit SDIO capped Wi-Fi
+		 * at a quarter of the bus rate). A failed switch keeps 1 bit.
+		 */
+		if (card->cccr.wide_bus) {
+			err = sdio_enable_4bit_bus(card);
+			if (err)
+				pr_warn("%s: 4-bit bus switch failed (%d), staying at 1 bit\n",
+					mmc_hostname(host), err);
+			err = 0;
+		}
+
 		if (oldcard)
 			mmc_remove_card(card);
 		else

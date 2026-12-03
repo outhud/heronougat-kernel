@@ -8,6 +8,7 @@
  *         this SoC: a panic would hang forever).
  */
 #include <linux/init.h>
+#include <linux/moduleparam.h>
 #include <linux/reboot.h>
 #include <linux/string.h>
 #include <linux/irqchip.h>
@@ -187,15 +188,25 @@ static void __init hero_init_machine(void)
 		platform_device_register_simple("htc_battery", -1, NULL, 0);
 }
 
-/* bring-up default: back to HBOOT fastboot, unless userspace asked for a normal boot */
+/*
+ * hero_reboot_normal=1 (release images): a plain restart (no reason, or Android's empty one from the power menu
+ * and `adb reboot`) boots the system again. Without it, the bring-up default: back to HBOOT fastboot unless
+ * userspace asked for "normal". "bootloader" and "recovery" are honoured either way; a panic or emergency restart
+ * (system_state != SYSTEM_RESTART) always stops in fastboot, so a crash on start cannot become a boot loop.
+ */
+static bool hero_reboot_normal;
+core_param(hero_reboot_normal, hero_reboot_normal, bool, 0644);
+
 static void hero_restart(enum reboot_mode mode, const char *cmd)
 {
 	u32 reason = HERO_REASON_BOOTLOADER;
 
-	if (system_state == SYSTEM_RESTART && cmd) {
-		if (!strcmp(cmd, "recovery"))
+	if (system_state == SYSTEM_RESTART) {
+		if (cmd && !strcmp(cmd, "recovery"))
 			reason = HERO_REASON_RECOVERY;
-		else if (!strcmp(cmd, "normal"))
+		else if (cmd && !strcmp(cmd, "normal"))
+			reason = HERO_REASON_NORMAL;
+		else if (hero_reboot_normal && (!cmd || !*cmd))
 			reason = HERO_REASON_NORMAL;
 	}
 	hero_crumb_arg(HC_RESTART, (unsigned char)mode);

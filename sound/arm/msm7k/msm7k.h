@@ -50,6 +50,8 @@
 #define QDSP_MODULE_QCAMTASK		0x0106dd8f
 #define QDSP_MODULE_JPEGTASK		0x0106dd8d
 #define QDSP_MODULE_LPMTASK		0x0106dd8e
+#define QDSP_MODULE_VIDEOTASK		0x0106dd73	/* video decoder (vendor adsp.h) */
+#define QDSP_MODULE_VIDEOENCTASK	0x0106dd83	/* video encoder */
 
 /* queue ids (vendor msm_adsp.h, 7x00 branch) */
 #define QDSP_uPAudPPCmd1Queue		10

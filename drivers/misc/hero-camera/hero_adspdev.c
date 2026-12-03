@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * drivers/misc/hero-camera/hero_adspdev.c - /dev/adsp/JPEGTASK and /dev/adsp/LPMTASK (hero-art stage 15)
+ * drivers/misc/hero-camera/hero_adspdev.c - /dev/adsp/JPEGTASK, LPMTASK, VIDEOTASK, VIDEOENCTASK (hero-art stage 15;
+ * the video nodes for the stock video decoders/encoder, VIDEO-DEC.md / VIDEO-ENC.md)
  *
  * HTC's liboemcamera.so encodes JPEGs on the ADSP's JPEG task ("q5" engine) through the vendor userspace ADSP
  * interface (vendor arch/arm/mach-msm/qdsp5_comp/adsp_driver.c, <linux/msm_adsp.h>): open the module's node,
@@ -9,10 +10,11 @@
  * reverse for the "output produced" messages). Without it the blob falls back to its software encoder, which is
  * ARMv7 NEON (SIGILL on the ARM1136, s15-c3g).
  *
- * This is a compact re-implementation for the two modules the blob uses, on top of the 7.3 ADSP transport
- * (sound/arm/msm7k/msm7k-adsp.c): same ioctl ABI, the vendor's per-module verify (JPEG, LPM) and patch (JPEG)
- * rules (adsp_jpeg_verify_cmd.c, adsp_lpm_verify_cmd.c, adsp_jpeg_patch_event.c), pmem regions per open file
- * (a module can be open only once: msm7k_adsp_get refuses a second client).
+ * This is a compact re-implementation for the modules HTC's blobs use, on top of the 7.3 ADSP transport
+ * (sound/arm/msm7k/msm7k-adsp.c): same ioctl ABI, the vendor's per-module verify (JPEG, LPM; video decoder and
+ * encoder in hero_adspdev_vdec.c / hero_adspdev_venc.c) and patch (JPEG) rules (adsp_jpeg_verify_cmd.c,
+ * adsp_lpm_verify_cmd.c, adsp_jpeg_patch_event.c, adsp_video_verify_cmd.c, adsp_videoenc_verify_cmd.c), pmem regions
+ * per open file (a module can be open only once: msm7k_adsp_get refuses a second client).
  */
 #include <linux/module.h>
 #include <linux/platform_device.h>
@@ -23,6 +25,7 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/hero_adsp.h>
+#include "hero_adspdev.h"
 #include "hero_pmem.h"
 #include "qdsp5jpegcmdi.h"
 #include "qdsp5jpegmsg.h"
@@ -62,51 +65,23 @@ struct adsp_pmem_info {
 #define QDSP_uPJpegActionCmdQueue	22
 #define QDSP_uPJpegCfgCmdQueue		23
 #define EVENT_MSG_ID			(~0u)
-#define ADSP_EVENT_MAX_SIZE		496
 
-struct pmem_region {
-	struct list_head list;
-	unsigned long vaddr, paddr, len;
-	struct file *file;
-};
+static int verify_jpeg(struct adspdev *a, unsigned queue, void *data, size_t size);
+static int verify_lpm(struct adspdev *a, unsigned queue, void *data, size_t size);
+static void patch_event_jpeg(struct adspdev *a, struct adsp_ev *e);
+static const struct adspdev_node jpeg_node = { .name = "JPEGTASK", .verify = verify_jpeg, .patch_event = patch_event_jpeg };
+static const struct adspdev_node lpm_node = { .name = "LPMTASK", .verify = verify_lpm };
 
-struct adsp_ev {
-	struct list_head list;
-	uint32_t size;
-	uint16_t msg_id, type;
-	int is16;
-	union {
-		uint16_t msg16[ADSP_EVENT_MAX_SIZE / 2];
-		uint32_t msg32[ADSP_EVENT_MAX_SIZE / 4];
-	} data;
-};
-
-enum { DEV_JPEG, DEV_LPM, NDEV };
-static const char *const dev_names[NDEV] = { "JPEGTASK", "LPMTASK" };
-
-struct adspdev {
-	const char *name;
-	int which;
-	struct cdev cdev;
-	struct device *device;
-	/* per open */
-	struct mutex lock;
-	struct msm7k_adsp_module *module;
-	struct list_head regions;
-	spinlock_t evlock;
-	struct list_head events;
-	wait_queue_head_t evwait;
-	int abort;
-	uint32_t dec_fmt;
-	unsigned int cmds, evs, fixups_failed;
-};
+/* minor numbers; the nodes are created in this order */
+static const struct adspdev_node *const nodes[] = { &jpeg_node, &lpm_node, &hero_adspdev_vdec_node, &hero_adspdev_venc_node };
+#define NDEV ARRAY_SIZE(nodes)
 
 static struct adspdev devs[NDEV];
 static struct class *adsp_class;
 static dev_t adsp_devno;
 
 /* ---------------- pmem regions (vendor adsp_pmem_*) ---------------- */
-static int fixup(struct adspdev *a, void *field, unsigned long len)
+int hero_adspdev_fixup(struct adspdev *a, void *field, unsigned long len)
 {
 	uint32_t *p = field, v = *p;
 	struct pmem_region *r, *hit = NULL;
@@ -129,7 +104,28 @@ static int fixup(struct adspdev *a, void *field, unsigned long len)
 	return 0;
 }
 
-static int paddr_fixup(struct adspdev *a, void *field)
+/* the 16-bit high/low address pairs of the video commands (vendor pmem_fixup_high_low + adsp_pmem_fixup_kvaddr) */
+int hero_adspdev_fixup_hilo(struct adspdev *a, uint16_t *high, uint16_t *low, unsigned long len, void **kvaddr)
+{
+	uint32_t v = (uint32_t)*high << 16 | *low;
+	struct pmem_region *r;
+
+	list_for_each_entry(r, &a->regions, list)
+		if (v >= r->vaddr && v < r->vaddr + r->len && v + len <= r->vaddr + r->len) {
+			uint32_t p = r->paddr + (v - r->vaddr);
+
+			*high = p >> 16;
+			*low = p & 0xffff;
+			if (kvaddr)
+				*kvaddr = r->kvaddr + (v - r->vaddr);
+			return 0;
+		}
+	a->fixups_failed++;
+	pr_err("adsp %s: not patching, vaddr 0x%08x len %lu not in a registered buffer\n", a->name, v, len);
+	return -1;
+}
+
+int hero_adspdev_paddr_fixup(struct adspdev *a, void *field)
 {
 	uint32_t *p = field, v = *p;
 	struct pmem_region *r;
@@ -148,8 +144,9 @@ static int region_add(struct adspdev *a, struct adsp_pmem_info *info)
 	struct pmem_region *r, *e;
 	unsigned long paddr, len;
 	struct file *f;
+	void *kvaddr;
 
-	if (hero_pmem_get_file(info->fd, &paddr, NULL, &len, &f))
+	if (hero_pmem_get_file(info->fd, &paddr, &kvaddr, &len, &f))
 		return -EINVAL;
 	list_for_each_entry(e, &a->regions, list)
 		if ((unsigned long)info->vaddr < e->vaddr + e->len && e->vaddr < (unsigned long)info->vaddr + len) {
@@ -164,6 +161,7 @@ static int region_add(struct adspdev *a, struct adsp_pmem_info *info)
 	}
 	r->vaddr = (unsigned long)info->vaddr;
 	r->paddr = paddr;
+	r->kvaddr = kvaddr;
 	r->len = len;
 	r->file = f;
 	list_add_tail(&r->list, &a->regions);
@@ -200,10 +198,10 @@ static int verify_jpeg_enc_cfg(struct adspdev *a, jpeg_cmd_enc_cfg *cmd, size_t 
 	if (frags > 16)
 		return -1;
 	for (i = 0; i < frags; i += 2)
-		if (fixup(a, &cmd->frag_cfg_part[i], luma) || fixup(a, &cmd->frag_cfg_part[i + 1], chroma))
+		if (hero_adspdev_fixup(a, &cmd->frag_cfg_part[i], luma) || hero_adspdev_fixup(a, &cmd->frag_cfg_part[i + 1], chroma))
 			return -1;
-	if (fixup(a, &cmd->op_buf_0_cfg_part1, cmd->op_buf_0_cfg_part2) ||
-	    fixup(a, &cmd->op_buf_1_cfg_part1, cmd->op_buf_1_cfg_part2))
+	if (hero_adspdev_fixup(a, &cmd->op_buf_0_cfg_part1, cmd->op_buf_0_cfg_part2) ||
+	    hero_adspdev_fixup(a, &cmd->op_buf_1_cfg_part1, cmd->op_buf_1_cfg_part2))
 		return -1;
 	return 0;
 }
@@ -214,14 +212,14 @@ static int verify_jpeg_dec_cfg(struct adspdev *a, jpeg_cmd_dec_cfg *cmd, size_t 
 
 	if (size != sizeof(*cmd))
 		return -1;
-	if (fixup(a, &cmd->ip_stream_buf_cfg_part1, cmd->ip_stream_buf_cfg_part2) ||
-	    fixup(a, &cmd->op_stream_buf_0_cfg_part1, cmd->op_stream_buf_0_cfg_part2) ||
-	    fixup(a, &cmd->op_stream_buf_1_cfg_part1, cmd->op_stream_buf_1_cfg_part2))
+	if (hero_adspdev_fixup(a, &cmd->ip_stream_buf_cfg_part1, cmd->ip_stream_buf_cfg_part2) ||
+	    hero_adspdev_fixup(a, &cmd->op_stream_buf_0_cfg_part1, cmd->op_stream_buf_0_cfg_part2) ||
+	    hero_adspdev_fixup(a, &cmd->op_stream_buf_1_cfg_part1, cmd->op_stream_buf_1_cfg_part2))
 		return -1;
 	a->dec_fmt = cmd->op_data_format & JPEG_CMD_DEC_OP_DATA_FORMAT_M;
 	div = a->dec_fmt == JPEG_CMD_DEC_OP_DATA_FORMAT_H2V2 ? 2 : 1;
-	if (fixup(a, &cmd->op_stream_buf_0_cfg_part3, cmd->op_stream_buf_0_cfg_part2 / div) ||
-	    fixup(a, &cmd->op_stream_buf_1_cfg_part3, cmd->op_stream_buf_1_cfg_part2 / div))
+	if (hero_adspdev_fixup(a, &cmd->op_stream_buf_0_cfg_part3, cmd->op_stream_buf_0_cfg_part2 / div) ||
+	    hero_adspdev_fixup(a, &cmd->op_stream_buf_1_cfg_part3, cmd->op_stream_buf_1_cfg_part2 / div))
 		return -1;
 	return 0;
 }
@@ -244,7 +242,7 @@ static int verify_jpeg(struct adspdev *a, unsigned queue, void *data, size_t siz
 
 			if (size != sizeof(*c))
 				return -1;
-			return fixup(a, &c->op_buf_addr, c->op_buf_size);
+			return hero_adspdev_fixup(a, &c->op_buf_addr, c->op_buf_size);
 		}
 		case JPEG_CMD_DEC_OP_CONSUMED: {
 			jpeg_cmd_dec_op_consumed *c = data;
@@ -252,15 +250,15 @@ static int verify_jpeg(struct adspdev *a, unsigned queue, void *data, size_t siz
 
 			if (size != sizeof(*c))
 				return -1;
-			return fixup(a, &c->luma_op_buf_addr, c->luma_op_buf_size) ||
-			       fixup(a, &c->chroma_op_buf_addr, c->luma_op_buf_size / div) ? -1 : 0;
+			return hero_adspdev_fixup(a, &c->luma_op_buf_addr, c->luma_op_buf_size) ||
+			       hero_adspdev_fixup(a, &c->chroma_op_buf_addr, c->luma_op_buf_size / div) ? -1 : 0;
 		}
 		case JPEG_CMD_DEC_IP: {
 			jpeg_cmd_dec_ip *c = data;
 
 			if (size != sizeof(*c))
 				return -1;
-			return fixup(a, &c->ip_buf_addr, c->ip_buf_size);
+			return hero_adspdev_fixup(a, &c->ip_buf_addr, c->ip_buf_size);
 		}
 		default:
 			return id > 7 ? -1 : 0;
@@ -282,27 +280,25 @@ static int verify_lpm(struct adspdev *a, unsigned queue, void *data, size_t size
 		col = c->ip_data_cfg_part1 & m;
 		in = c->ip_data_cfg_part2 & m;
 		out = c->op_data_cfg_part1 & m;
-		if ((c->ip_data_cfg_part4 && fixup(a, &c->ip_data_cfg_part4, col * in)) ||
-		    (c->op_data_cfg_part3 && fixup(a, &c->op_data_cfg_part3, col * out)))
+		if ((c->ip_data_cfg_part4 && hero_adspdev_fixup(a, &c->ip_data_cfg_part4, col * in)) ||
+		    (c->op_data_cfg_part3 && hero_adspdev_fixup(a, &c->op_data_cfg_part3, col * out)))
 			return -1;
 		return 0;
 	}
 	return c->cmd_id > 1 ? -1 : 0;
 }
 
-static void patch_event(struct adspdev *a, struct adsp_ev *e)
+static void patch_event_jpeg(struct adspdev *a, struct adsp_ev *e)
 {
-	if (a->which != DEV_JPEG)
-		return;
 	if (e->msg_id == JPEG_MSG_ENC_OP_PRODUCED) {
 		jpeg_msg_enc_op_produced *m = (void *)e->data.msg16;
 
-		paddr_fixup(a, &m->op_buf_addr);
+		hero_adspdev_paddr_fixup(a, &m->op_buf_addr);
 	} else if (e->msg_id == JPEG_MSG_DEC_OP_PRODUCED) {
 		jpeg_msg_dec_op_produced *m = (void *)e->data.msg16;
 
-		paddr_fixup(a, &m->luma_op_buf_addr);
-		paddr_fixup(a, &m->chroma_op_buf_addr);
+		hero_adspdev_paddr_fixup(a, &m->luma_op_buf_addr);
+		hero_adspdev_paddr_fixup(a, &m->chroma_op_buf_addr);
 	}
 }
 
@@ -382,9 +378,11 @@ static long get_event(struct adspdev *a, void __user *arg)
 	if (!e)
 		return -EAGAIN;
 	if (e->type == 0) {
-		mutex_lock(&a->lock);
-		patch_event(a, e);
-		mutex_unlock(&a->lock);
+		if (a->node->patch_event) {
+			mutex_lock(&a->lock);
+			a->node->patch_event(a, e);
+			mutex_unlock(&a->lock);
+		}
 	}
 	rc = 0;
 	if (evt.len < e->size) {
@@ -409,15 +407,17 @@ out:
 static long write_cmd(struct adspdev *a, void __user *arg)
 {
 	struct adsp_command_t cmd;
-	u8 buf[256], *data = buf;
+	u8 buf[256] = { 0 }, *data = buf;
 	long rc;
 
 	if (copy_from_user(&cmd, arg, sizeof(cmd)))
 		return -EFAULT;
-	if (cmd.len > 4096 || cmd.len < 4)
+	/* the video tasks' 16-bit commands can be a single halfword (VIDENC_CMD_ACTIVE/IDLE/STATUS_QUERY); the copy is
+	 * zero-padded to 4 bytes, so checks that read a 32-bit id never see stale bytes */
+	if (cmd.len > 4096 || cmd.len < 2)
 		return -EINVAL;
 	if (cmd.len > sizeof(buf)) {
-		data = kmalloc(cmd.len, GFP_KERNEL);
+		data = kzalloc(cmd.len, GFP_KERNEL);
 		if (!data)
 			return -ENOMEM;
 	}
@@ -426,7 +426,7 @@ static long write_cmd(struct adspdev *a, void __user *arg)
 		goto out;
 	}
 	mutex_lock(&a->lock);
-	rc = (a->which == DEV_JPEG ? verify_jpeg : verify_lpm)(a, cmd.queue, data, cmd.len);
+	rc = a->node->verify(a, cmd.queue, data, cmd.len);
 	if (rc) {
 		pr_err("adsp %s: command (queue %u, id %u, %u bytes) refused\n", a->name, cmd.queue,
 		       *(uint32_t *)data, cmd.len);
@@ -552,7 +552,8 @@ static int __init hero_adspdev_init(void)
 	for (i = 0; i < NDEV; i++) {
 		struct adspdev *a = &devs[i];
 
-		a->name = dev_names[i];
+		a->node = nodes[i];
+		a->name = nodes[i]->name;
 		a->which = i;
 		mutex_init(&a->lock);
 		INIT_LIST_HEAD(&a->regions);
@@ -566,10 +567,10 @@ static int __init hero_adspdev_init(void)
 			continue;
 		a->device = device_create(adsp_class, NULL, MKDEV(MAJOR(adsp_devno), i), NULL, "%s", a->name);
 	}
-	pr_info("hero_adspdev: /dev/adsp/JPEGTASK, /dev/adsp/LPMTASK\n");
+	pr_info("hero_adspdev: /dev/adsp/JPEGTASK, LPMTASK, VIDEOTASK, VIDEOENCTASK\n");
 	return 0;
 }
 late_initcall(hero_adspdev_init);
 
-MODULE_DESCRIPTION("HTC Hero userspace ADSP nodes for the camera's JPEG and LPM tasks");
+MODULE_DESCRIPTION("HTC Hero userspace ADSP nodes: the camera's JPEG and LPM tasks, the video decoder and encoder");
 MODULE_LICENSE("GPL");

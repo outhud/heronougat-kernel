@@ -25,6 +25,9 @@
  *  - no wakelocks (no suspend on this kernel yet).
  *  - camera (hero-art stage 15): VFETASK (holds vfe_clk while open, as the vendor did) and QCAMTASK, for
  *    the in-kernel camera driver only (no /dev/adsp, so no verify/patch code).
+
+ *  - video (hero-art VIDEO-DEC.md / VIDEO-ENC.md): VIDEOTASK and VIDEOENCTASK, for HTC's OMX components through
+ *    /dev/adsp (drivers/misc/hero-camera/hero_adspdev*.c, which has the verify code).
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -158,6 +161,12 @@ static struct msm7k_adsp_module modules[] = {
 	{ .name = "JPEGTASK",		.id = QDSP_MODULE_JPEGTASK, .clk_name = "vdc_clk", .clk_rate = 96000000,
 	  .rpc_events = true },
 	{ .name = "LPMTASK",		.id = QDSP_MODULE_LPMTASK, .rpc_events = true },
+	/* video decoder and encoder (hero-art VIDEO-DEC.md / VIDEO-ENC.md; /dev/adsp nodes in hero_adspdev): vdc_clk at
+	 * 96 MHz as in the vendor adsp_info.c */
+	{ .name = "VIDEOTASK",		.id = QDSP_MODULE_VIDEOTASK, .clk_name = "vdc_clk", .clk_rate = 96000000,
+	  .rpc_events = true },
+	{ .name = "VIDEOENCTASK",	.id = QDSP_MODULE_VIDEOENCTASK, .clk_name = "vdc_clk", .clk_rate = 96000000,
+	  .rpc_events = true },
 };
 
 static struct {
